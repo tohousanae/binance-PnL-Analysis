@@ -1,0 +1,1321 @@
+import csv
+import hashlib
+import hmac
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from collections import Counter, defaultdict
+from datetime import datetime
+
+# ==========================================
+# 1. 敏感資料獨立設定檔、資料夾與行情設定
+# ==========================================
+SECRETS_FILE = "secrets.json"
+SECRETS_EXAMPLE_FILE = "secrets.example.json"
+IMPORT_FOLDER = "import"
+EXPORT_FOLDER = "export"
+
+# 是否啟用幣安 API 讀取即時錢包餘額與進行中雙幣持倉（唯讀權限即可）
+USE_BINANCE_API = False
+
+# 抓不到幣安即時行情（離線／逾時）時的備援預設價格（USD）；若不想套用預設價可改為 {}
+FALLBACK_PRICES = {
+    "ETH": 1690.21,
+    "BTC": 85000.0,
+    "BNB": 600.0,
+    "XRP": 1.5,
+}
+
+# 選填：若你有透過 C2C / 刷卡買幣（交易流水僅顯示單邊入帳、無扣款 USDT），
+# 可在此依流水時間補填實際花費的 USD 成本，例如：{"2026-05-01 12:00:00": 300.0}
+FIAT_BUY_COST_OVERRIDES = {}
+
+# 純依 CSV 計算時可設為 None；若啟用 API 或手動快照，會自動做全幣種校準與雙幣鎖倉拆分
+MANUAL_WALLET_SNAPSHOT = None
+MANUAL_OPEN_DUAL_HOLDINGS = {}
+
+# 只印出有持倉、有已實現盈虧或有賺息的幣種（設為 False 可印出所有出現過的幣種）
+ONLY_ACTIVE_COINS = True
+
+STABLECOINS = {"USDT", "USDC", "FDUSD", "BUSD", "TUSD", "DAI", "USDP", "BFUSD", "RWUSD", "USD1"}
+LD_TOKEN_ALIASES = {
+    "LD1MBBDOGE": "1MBABYDOGE",
+}
+REAL_LD_COINS = {"LDO"}
+TERMINAL_DCI_STATUSES = {"SETTLED", "PURCHASE_FAIL", "REFUNDING", "REFUND_SUCCESS", "CANCELLED", "EXPIRED"}
+SKIP_PRINCIPAL_KEYWORDS = (
+    "Simple Earn Flexible Subscription", "Simple Earn Flexible Redemption",
+    "Simple Earn Locked Subscription", "Simple Earn Locked Redemption",
+    "Savings purchase", "Savings Redemption", "Staking Purchase", "Staking Redemption",
+    "POS savings purchase", "POS savings redemption", "Launchpool Subscription",
+    "Launchpool Subscription/Redemption", "RWUSD - Subscription", "RWUSD - Redemption",
+    "BFUSD Subscription", "BFUSD Redemption", "Transfer",
+    "申购", "申購", "赎回", "贖回", "划转", "劃轉",
+)
+IGNORE_LOAN_KEYWORDS = ("Loan", "Repay", "Borrow", "借币", "借幣", "還幣")
+REWARD_KEYWORDS = (
+    "Interest", "Reward", "Distribution", "Airdrop", "Referral", "Cashback",
+    "Launchpool", "Megadrop", "Rebate", "Bonus", "Crypto Box", "Voucher",
+    "On-Chain", "Staking Reward",
+    "利息", "收益", "分发", "分發", "空投", "返佣", "奖励", "獎勵", "红包", "紅包",
+    "链上", "鏈上"
+)
+FEE_KEYWORDS = ("Fee", "Commission", "手续费", "手續費")
+DEPOSIT_KEYWORDS = ("Deposit", "充值")
+C2C_FIAT_KEYWORDS = ("C2C", "P2P", "Buy Crypto", "Fiat", "法币", "法幣", "买币", "買幣", "快捷买币", "快捷買幣")
+WITHDRAW_KEYWORDS = ("Withdraw", "提现", "提現", "Card - Transaction")
+FUTURES_KEYWORDS = (
+    "futures", "Realized Profit and Loss", "Funding Fee", "Insurance Clear",
+    "Insurance Fund", "Futures Referral",
+    "合约", "合約", "已实现盈亏", "已實現盈虧", "资金费用", "資金費用", "保险基金", "保險基金"
+)
+
+
+def load_secrets(secrets_path=SECRETS_FILE):
+    """
+    從獨立金鑰檔（secrets.json）或環境變數讀取敏感設定（相容單一主帳戶與多子帳戶 ACCOUNTS 陣列）；
+    若 secrets.json 不存在，則建立空白範本 secrets.example.json。
+    """
+    cfg = {
+        "BINANCE_API_KEY": os.getenv("BINANCE_API_KEY", "").strip(),
+        "BINANCE_API_SECRET": os.getenv("BINANCE_API_SECRET", "").strip(),
+        "USE_BINANCE_API": USE_BINANCE_API,
+        "ACCOUNTS": [],
+    }
+
+    if not os.path.exists(SECRETS_EXAMPLE_FILE):
+        example_data = {
+            "BINANCE_API_KEY": "貼上你的主帳戶唯讀 API Key",
+            "BINANCE_API_SECRET": "貼上你的主帳戶唯讀 API Secret",
+            "USE_BINANCE_API": False,
+            "ACCOUNTS": [
+                {
+                    "name": "子帳戶1（選填，無子帳戶可留空陣列 []）",
+                    "api_key": "貼上子帳戶唯讀 API Key",
+                    "api_secret": "貼上子帳戶唯讀 API Secret",
+                    "enabled": False,
+                }
+            ],
+        }
+        try:
+            with open(SECRETS_EXAMPLE_FILE, "w", encoding="utf-8") as f:
+                json.dump(example_data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    if os.path.exists(secrets_path):
+        try:
+            with open(secrets_path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                key_val = str(data.get("BINANCE_API_KEY", "")).strip()
+                sec_val = str(data.get("BINANCE_API_SECRET", "")).strip()
+                if key_val and "貼上你的" not in key_val:
+                    cfg["BINANCE_API_KEY"] = key_val
+                if sec_val and "貼上你的" not in sec_val:
+                    cfg["BINANCE_API_SECRET"] = sec_val
+                if "USE_BINANCE_API" in data:
+                    cfg["USE_BINANCE_API"] = bool(data["USE_BINANCE_API"])
+                raw_accounts = data.get("ACCOUNTS", [])
+                if isinstance(raw_accounts, list):
+                    cfg["ACCOUNTS"] = raw_accounts
+        except Exception as exc:
+            print(f"[警告] 讀取 {secrets_path} 失敗：{exc}")
+
+    # 整理有效且不重複的帳戶清單（相容舊版單一 Key 與新版 ACCOUNTS 多帳戶）
+    resolved_accounts = []
+    seen_keys = set()
+
+    if cfg["BINANCE_API_KEY"] and cfg["BINANCE_API_SECRET"]:
+        seen_keys.add(cfg["BINANCE_API_KEY"])
+        resolved_accounts.append({
+            "name": "主帳戶",
+            "api_key": cfg["BINANCE_API_KEY"],
+            "api_secret": cfg["BINANCE_API_SECRET"],
+        })
+
+    for idx, acc in enumerate(cfg["ACCOUNTS"], start=1):
+        if not isinstance(acc, dict):
+            continue
+        if acc.get("enabled", True) is False:
+            continue
+        ak = str(acc.get("api_key") or acc.get("BINANCE_API_KEY") or "").strip()
+        sk = str(acc.get("api_secret") or acc.get("BINANCE_API_SECRET") or "").strip()
+        if not ak or not sk or "貼上" in ak or "貼上" in sk:
+            continue
+        if ak in seen_keys:
+            continue
+        seen_keys.add(ak)
+        acc_name = str(acc.get("name") or f"帳戶{idx}").strip()
+        resolved_accounts.append({
+            "name": acc_name,
+            "api_key": ak,
+            "api_secret": sk,
+        })
+
+    cfg["RESOLVED_ACCOUNTS"] = resolved_accounts
+    return cfg
+
+
+def parse_amt_coin(text):
+    if text is None:
+        return 0.0, ""
+    s = str(text).strip()
+    if not s or s.lower() == "nan":
+        return 0.0, ""
+    m = re.match(r"^([+-]?\d+(?:\.\d+)?)\s*([A-Za-z0-9_]+)$", s)
+    if not m:
+        return 0.0, ""
+    return float(m.group(1)), m.group(2).upper()
+
+
+def parse_number(text):
+    if text is None:
+        return None
+    s = str(text).strip().replace(",", "")
+    if not s or s.lower() == "nan":
+        return None
+    m = re.search(r"([+-]?\d+(?:\.\d+)?)", s)
+    return float(m.group(1)) if m else None
+
+
+def normalize_dt(dt_str):
+    if not dt_str:
+        return ""
+    s = str(dt_str).strip().replace("/", "-")
+    if len(s) == 16:  # YYYY-MM-DD HH:MM -> YYYY-MM-DD HH:MM:00
+        s += ":00"
+    return s
+
+
+def ts_ms_to_local_str(ms_val):
+    if not ms_val:
+        return ""
+    try:
+        return datetime.fromtimestamp(float(ms_val) / 1000.0).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return ""
+
+
+def get_col_value(row, candidates, fallback_idx):
+    for key in candidates:
+        if key in row and row[key] is not None:
+            return str(row[key]).strip()
+    vals = list(row.values())
+    if len(vals) > fallback_idx and vals[fallback_idx] is not None:
+        return str(vals[fallback_idx]).strip()
+    return ""
+
+
+def auto_discover_files(base_dir=IMPORT_FOLDER):
+    """
+    自動掃描 import 資料夾（及其子目錄）下的新 CSV / ZIP 檔，不寫死檔名。
+    """
+    os.makedirs(base_dir, exist_ok=True)
+    extract_root = os.path.join(base_dir, "_auto_extracted")
+    os.makedirs(extract_root, exist_ok=True)
+
+    for root, _, files in os.walk(base_dir):
+        if os.path.abspath(root).startswith(os.path.abspath(extract_root)):
+            continue
+        for fn in files:
+            if fn.lower().endswith(".zip"):
+                zp = os.path.join(root, fn)
+                target_dir = os.path.join(extract_root, os.path.splitext(fn)[0])
+                if not os.path.exists(target_dir):
+                    try:
+                        with zipfile.ZipFile(zp, "r") as zf:
+                            zf.extractall(target_dir)
+                    except Exception:
+                        pass
+
+    tx_files, dual_files, discount_files = [], [], []
+    for root, _, files in os.walk(base_dir):
+        for fn in files:
+            if not fn.lower().endswith(".csv"):
+                continue
+            fp = os.path.join(root, fn)
+            low_name = fn.lower()
+            try:
+                with open(fp, mode="r", encoding="utf-8-sig") as f:
+                    header_line = f.readline()
+            except Exception:
+                continue
+
+            if ("双币" in fn or "雙幣" in fn or "dual" in low_name) or (
+                "订单类型" in header_line and "目标价格" in header_line
+            ):
+                dual_files.append(fp)
+            elif ("折价" in fn or "折價" in fn or "discount" in low_name) or (
+                "目标买入价格" in header_line and "敲出价格" in header_line
+            ):
+                discount_files.append(fp)
+            elif ("交易流水" in fn or "transaction" in low_name or "ledger" in low_name) or (
+                any(k in header_line for k in ("UTC_Time", "时间", "時間"))
+                and any(k in header_line for k in ("Change", "变更", "變更"))
+            ):
+                tx_files.append(fp)
+
+    tx_files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    dual_files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    discount_files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    return tx_files, dual_files, discount_files
+
+
+def fetch_prices():
+    """
+    先抓 XXXUSDT 報價，若無則改抓 XXXUSDC；若連線失敗或逾時則使用 FALLBACK_PRICES。
+    回傳 (prices, price_sources)。
+    """
+    prices = {coin: 1.0 for coin in STABLECOINS}
+    price_sources = {coin: "穩定幣錨定(1.0)" for coin in STABLECOINS}
+    try:
+        req = urllib.request.Request(
+            "https://api.binance.com/api/v3/ticker/price",
+            headers={"User-Agent": "Mozilla/5.0"}
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            usdt_map = {}
+            usdc_map = {}
+            for item in data:
+                sym = str(item.get("symbol", "")).upper()
+                try:
+                    p_val = float(item["price"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if sym.endswith("USDT") and len(sym) > 4:
+                    usdt_map[sym[:-4]] = p_val
+                elif sym.endswith("USDC") and len(sym) > 4:
+                    usdc_map[sym[:-4]] = p_val
+
+            for coin, p_val in usdt_map.items():
+                if coin not in STABLECOINS:
+                    prices[coin] = p_val
+                    price_sources[coin] = "USDT"
+
+            for coin, p_val in usdc_map.items():
+                if coin not in STABLECOINS and coin not in prices:
+                    prices[coin] = p_val
+                    price_sources[coin] = "USDC"
+    except Exception:
+        for coin, p_val in FALLBACK_PRICES.items():
+            coin_upper = str(coin).upper()
+            if coin_upper not in prices:
+                prices[coin_upper] = float(p_val)
+                price_sources[coin_upper] = "備援預設值"
+    return prices, price_sources
+
+
+def binance_signed_get(path, params=None, api_key="", api_secret="", base_url="https://api.binance.com"):
+    query = dict(params or {})
+    query["recvWindow"] = 10000
+    query["timestamp"] = int(time.time() * 1000)
+    qs = urllib.parse.urlencode(query)
+    sig = hmac.new(api_secret.encode("utf-8"), qs.encode("utf-8"), hashlib.sha256).hexdigest()
+    url = f"{base_url}{path}?{qs}&signature={sig}"
+    req = urllib.request.Request(url, headers={"X-MBX-APIKEY": api_key, "User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"HTTP {e.code}: {err_body}") from e
+
+
+def resolve_ld_token(asset, known_coins=None):
+    c = str(asset).upper()
+    if c in LD_TOKEN_ALIASES:
+        return LD_TOKEN_ALIASES[c], True
+    if c.startswith("LD") and len(c) > 2 and c not in REAL_LD_COINS:
+        base = c[2:]
+        if base in STABLECOINS or (known_coins and base in known_coins):
+            return base, True
+    return c, False
+
+
+def fetch_single_account_snapshot(account_name, api_key, api_secret, known_coins=None):
+    """
+    透過幣安唯讀 API 讀取單一帳戶的現貨、資金、賺幣活期/定期、進行中雙幣與合約錢包餘額。
+    """
+    known = set(known_coins or set()) | STABLECOINS
+    snap = defaultdict(float)
+    open_dual = defaultdict(float)
+    api_dual_orders = []
+    futures_wallet = defaultdict(lambda: {"balance": 0.0, "unrealized_pnl": 0.0})
+
+    # 1. 現貨帳戶
+    acct = binance_signed_get("/api/v3/account", {}, api_key, api_secret)
+    spot_raw = {}
+    for b in acct.get("balances", []):
+        coin = str(b.get("asset", "")).upper()
+        amt = float(b.get("free", 0.0)) + float(b.get("locked", 0.0))
+        if amt > 0:
+            spot_raw[coin] = amt
+
+    # 2. 資金帳戶
+    try:
+        funding = binance_signed_get("/sapi/v1/asset/get-funding-asset", {"needBtcValuation": "false"}, api_key, api_secret)
+        for item in funding:
+            coin = str(item.get("asset", "")).upper()
+            amt = float(item.get("free", 0.0)) + float(item.get("locked", 0.0)) + float(item.get("freeze", 0.0))
+            if amt > 0:
+                snap[coin] += amt
+    except Exception:
+        pass
+
+    # 3. 賺幣活期（Simple Earn Flexible）
+    flex_ok = False
+    flex_count = 0
+    try:
+        page = 1
+        while True:
+            flex = binance_signed_get(
+                "/sapi/v1/simple-earn/flexible/position",
+                {"size": 100, "current": page},
+                api_key,
+                api_secret,
+            )
+            rows = flex.get("rows", [])
+            for item in rows:
+                coin = str(item.get("asset", "")).upper()
+                amt = float(item.get("totalAmount", 0.0))
+                if coin and amt > 0:
+                    snap[coin] += amt
+                    known.add(coin)
+                    flex_count += 1
+            if len(rows) < 100:
+                break
+            page += 1
+        flex_ok = True
+    except Exception:
+        pass
+
+    # 合併現貨帳戶（若活期 API 已成功讀取，忽略現貨中的 LDxxx 憑證避免重複計算）
+    for raw_coin, amt in spot_raw.items():
+        mapped_coin, is_ld_receipt = resolve_ld_token(raw_coin, known)
+        if is_ld_receipt and flex_ok:
+            continue
+        snap[mapped_coin] += amt
+
+    # 4. 賺幣定期（Simple Earn Locked）
+    locked_count = 0
+    try:
+        page = 1
+        while True:
+            locked = binance_signed_get(
+                "/sapi/v1/simple-earn/locked/position",
+                {"size": 100, "current": page},
+                api_key,
+                api_secret,
+            )
+            rows = locked.get("rows", [])
+            for item in rows:
+                coin = str(item.get("asset", "")).upper()
+                amt = float(item.get("amount") or item.get("totalAmount") or 0.0)
+                if coin and amt > 0:
+                    snap[coin] += amt
+                    locked_count += 1
+            if len(rows) < 100:
+                break
+            page += 1
+    except Exception:
+        pass
+
+    # 5. 進行中雙幣投資（purchaseStatus 為 PURCHASE_SUCCESS 等未結算狀態）
+    dci_api_ok = False
+    dci_err_msg = ""
+    try:
+        page = 1
+        while True:
+            dci = binance_signed_get(
+                "/sapi/v1/dci/product/positions",
+                {"pageSize": 100, "pageIndex": page},
+                api_key,
+                api_secret,
+            )
+            plist = dci.get("list", [])
+            for pos in plist:
+                p_status = str(pos.get("purchaseStatus") or pos.get("status") or "").upper()
+                if p_status in TERMINAL_DCI_STATUSES:
+                    continue
+                inv_coin = str(pos.get("investCoin", "")).upper()
+                exe_coin = str(pos.get("exercisedCoin", "")).upper()
+                amt = float(pos.get("subscriptionAmount", 0.0))
+                strike_p = float(pos.get("strikePrice", 0.0))
+                opt_type = str(pos.get("optionType", "")).upper()
+                sub_dt = ts_ms_to_local_str(pos.get("createTimestamp"))
+                settle_dt = ts_ms_to_local_str(pos.get("settleDate"))
+
+                if opt_type == "PUT" or (not opt_type and inv_coin in STABLECOINS):
+                    order_type = "Buy Low"
+                    product = f"{exe_coin}/{inv_coin}" if exe_coin else inv_coin
+                else:
+                    order_type = "Sell High"
+                    product = f"{inv_coin}/{exe_coin}" if exe_coin else inv_coin
+
+                if inv_coin and amt > 0:
+                    open_dual[inv_coin] += amt
+                    snap[inv_coin] += amt
+                    api_dual_orders.append({
+                        "account": account_name,
+                        "product": product,
+                        "order_type": order_type,
+                        "sub_dt": sub_dt,
+                        "settle_dt": settle_dt,
+                        "sub_amt": amt,
+                        "sub_coin": inv_coin,
+                        "target_p": strike_p,
+                    })
+            if len(plist) < 100:
+                break
+            page += 1
+        dci_api_ok = True
+    except Exception as exc:
+        dci_err_msg = str(exc)
+
+    # 6. 合約帳戶即時餘額與未實現盈虧（U本位 + 幣本位，若 API Key 未勾選合約權限則自動略過）
+    futures_api_ok = False
+    try:
+        um_balances = binance_signed_get(
+            "/fapi/v2/balance", {}, api_key, api_secret, base_url="https://fapi.binance.com"
+        )
+        if isinstance(um_balances, list):
+            for item in um_balances:
+                asset = str(item.get("asset", "")).upper()
+                bal = float(item.get("balance", 0.0))
+                unpnl = float(item.get("crossUnPnl", 0.0))
+                if asset and (abs(bal) > 1e-12 or abs(unpnl) > 1e-12):
+                    futures_wallet[asset]["balance"] += bal
+                    futures_wallet[asset]["unrealized_pnl"] += unpnl
+            futures_api_ok = True
+    except Exception:
+        pass
+
+    try:
+        cm_balances = binance_signed_get(
+            "/dapi/v1/balance", {}, api_key, api_secret, base_url="https://dapi.binance.com"
+        )
+        if isinstance(cm_balances, list):
+            for item in cm_balances:
+                asset = str(item.get("asset", "")).upper()
+                bal = float(item.get("balance", 0.0))
+                unpnl = float(item.get("crossUnPnl", 0.0))
+                if asset and (abs(bal) > 1e-12 or abs(unpnl) > 1e-12):
+                    futures_wallet[asset]["balance"] += bal
+                    futures_wallet[asset]["unrealized_pnl"] += unpnl
+            futures_api_ok = True
+    except Exception:
+        pass
+
+    return {
+        "account_name": account_name,
+        "snap": dict(snap),
+        "open_dual": dict(open_dual),
+        "api_dual_orders": api_dual_orders,
+        "dci_api_ok": dci_api_ok,
+        "dci_err_msg": dci_err_msg,
+        "flex_count": flex_count,
+        "locked_count": locked_count,
+        "futures_wallet": dict(futures_wallet),
+        "futures_api_ok": futures_api_ok,
+    }
+
+
+def fetch_all_binance_accounts(accounts, known_coins=None):
+    """
+    彙總所有已設定的幣安帳戶（主帳戶 + 子帳戶）。
+    """
+    if not accounts:
+        print("[提示] 未設定有效的 BINANCE_API_KEY / BINANCE_API_SECRET，已改用純 CSV 計算。")
+        return None, None, [], False, {}, False
+
+    agg_snap = defaultdict(float)
+    agg_open_dual = defaultdict(float)
+    agg_dual_orders = []
+    agg_futures_wallet = defaultdict(lambda: {"balance": 0.0, "unrealized_pnl": 0.0})
+
+    success_accounts = 0
+    any_dci_ok = False
+    any_futures_ok = False
+    total_flex = 0
+    total_locked = 0
+
+    for acc in accounts:
+        name = acc["name"]
+        try:
+            res = fetch_single_account_snapshot(name, acc["api_key"], acc["api_secret"], known_coins=known_coins)
+            success_accounts += 1
+            total_flex += res["flex_count"]
+            total_locked += res["locked_count"]
+            if res["dci_api_ok"]:
+                any_dci_ok = True
+            elif res["dci_err_msg"]:
+                print(f"[API 雙幣查詢提示 - {name}] 無法讀取雙幣持倉（{res['dci_err_msg']}）")
+            if res["futures_api_ok"]:
+                any_futures_ok = True
+
+            for c, val in res["snap"].items():
+                agg_snap[c] += val
+            for c, val in res["open_dual"].items():
+                agg_open_dual[c] += val
+            agg_dual_orders.extend(res["api_dual_orders"])
+            for c, fdata in res["futures_wallet"].items():
+                agg_futures_wallet[c]["balance"] += fdata["balance"]
+                agg_futures_wallet[c]["unrealized_pnl"] += fdata["unrealized_pnl"]
+        except Exception as exc:
+            print(f"[警告] 讀取「{name}」API 失敗（{exc}）")
+
+    if success_accounts == 0:
+        print("[提示] 所有幣安 API 帳戶讀取皆未成功，已自動改用純 CSV 計算。")
+        return None, None, [], False, {}, False
+
+    acc_label = f"{success_accounts} 個帳戶" if len(accounts) > 1 else "主帳戶"
+    print(
+        f"[API 串接成功] 已讀取幣安即時餘額（{acc_label}、共 {len(agg_snap)} 個幣種｜"
+        f"活期 {total_flex} 筆、定期 {total_locked} 筆、API 雙幣 {len(agg_dual_orders)} 筆）"
+    )
+    return (
+        dict(agg_snap),
+        dict(agg_open_dual),
+        agg_dual_orders,
+        any_dci_ok,
+        dict(agg_futures_wallet),
+        any_futures_ok,
+    )
+
+
+def load_tx_rows(files):
+    file_row_counts = []
+    row_templates = {}
+    for f_idx, path in enumerate(files):
+        if not path or not os.path.exists(path):
+            continue
+        counts = Counter()
+        with open(path, mode="r", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            for r_idx, row in enumerate(reader):
+                time_raw = get_col_value(
+                    row,
+                    ("UTC_Time", "时间", "时间(UTC+8)", "时间(UTC)", "時間", "時間(UTC+8)", "時間(UTC)", "Time"),
+                    1
+                )
+                change_raw = get_col_value(
+                    row,
+                    ("Change", "变更", "变化", "變化", "变动", "變動", "数量", "數量"),
+                    5
+                )
+                if not time_raw or not change_raw:
+                    continue
+                try:
+                    chg_val = float(change_raw.replace(",", ""))
+                except ValueError:
+                    continue
+                norm_time = normalize_dt(time_raw)
+                account = get_col_value(row, ("Account", "账户", "帳戶"), 2)
+                op = get_col_value(row, ("Operation", "操作", "类别", "類別"), 3)
+                coin = get_col_value(row, ("Coin", "币种", "幣種", "资产", "資產"), 4).upper()
+                remark = get_col_value(row, ("Remark", "备注", "備註"), 6)
+                sig = (norm_time, account, op, coin, round(chg_val, 10), remark)
+                counts[sig] += 1
+                if sig not in row_templates:
+                    row_templates[sig] = {
+                        "order": (norm_time, f_idx, r_idx),
+                        "time": norm_time,
+                        "account": account,
+                        "op": op,
+                        "coin": coin,
+                        "change": chg_val,
+                        "remark": remark,
+                    }
+        file_row_counts.append(counts)
+
+    merged_counts = Counter()
+    for counts in file_row_counts:
+        for sig, cnt in counts.items():
+            if cnt > merged_counts[sig]:
+                merged_counts[sig] = cnt
+
+    rows = []
+    for sig, cnt in merged_counts.items():
+        base = row_templates[sig]
+        for dup_i in range(cnt):
+            item = dict(base)
+            item["order"] = (base["order"][0], base["order"][1], base["order"][2], dup_i)
+            rows.append(item)
+    rows.sort(key=lambda x: x["order"])
+    return rows
+
+
+def export_csv_reports(export_dir, summary_rows, detail_rows, futures_rows=None):
+    """
+    將全幣種損益統計摘要、逐筆交易明細與合約帳戶損益統計匯出至 export 資料夾。
+    """
+    os.makedirs(export_dir, exist_ok=True)
+    summary_path = os.path.join(export_dir, "全幣種損益統計摘要.csv")
+    detail_path = os.path.join(export_dir, "全幣種逐筆交易明細.csv")
+    futures_path = os.path.join(export_dir, "合約帳戶損益統計.csv")
+
+    summary_fields = [
+        "Coin",
+        "Total_Qty",
+        "Liquid_Qty",
+        "Locked_Dual_Qty",
+        "Rewards_Qty",
+        "Cost_Basis_USD",
+        "Pure_Buy_Avg_USD",
+        "Net_Breakeven_Avg_USD",
+        "Current_Price_USD",
+        "Price_Source",
+        "Realized_PnL_USD",
+        "Unrealized_PnL_USD",
+    ]
+    with open(summary_path, mode="w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=summary_fields)
+        writer.writeheader()
+        writer.writerows(summary_rows)
+
+    detail_fields = [
+        "Time",
+        "Type",
+        "Action",
+        "Coin",
+        "Quantity",
+        "Unit_Price_USD",
+        "Total_USD",
+        "Realized_PnL_USD",
+        "Remark",
+    ]
+    with open(detail_path, mode="w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=detail_fields)
+        writer.writeheader()
+        writer.writerows(detail_rows)
+
+    exported = [summary_path, detail_path]
+    if futures_rows:
+        futures_fields = [
+            "Coin",
+            "CSV_Realized_And_Funding_PnL",
+            "API_Wallet_Balance",
+            "API_Unrealized_PnL",
+            "Current_Price_USD",
+            "Estimated_Total_Value_USD",
+        ]
+        with open(futures_path, mode="w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=futures_fields)
+            writer.writeheader()
+            writer.writerows(futures_rows)
+        exported.append(futures_path)
+
+    return exported
+
+
+def main():
+    secrets_cfg = load_secrets(SECRETS_FILE)
+    resolved_accounts = secrets_cfg.get("RESOLVED_ACCOUNTS", [])
+    tx_files, dual_files, discount_files = auto_discover_files(IMPORT_FOLDER)
+    print(f"[自動掃描 ./{IMPORT_FOLDER}] 交易流水 {len(tx_files)} 檔 | 雙幣投資 {len(dual_files)} 檔 | 折價買幣 {len(discount_files)} 檔")
+
+    prices, price_sources = fetch_prices()
+    tx_rows = load_tx_rows(tx_files)
+
+    all_coins = set()
+    for r in tx_rows:
+        if r["coin"]:
+            all_coins.add(r["coin"])
+
+    wallet_snapshot = MANUAL_WALLET_SNAPSHOT
+    open_dual_holdings = dict(MANUAL_OPEN_DUAL_HOLDINGS)
+    api_dual_orders = []
+    futures_wallet_api = {}
+    api_connected = False
+    dci_api_ok = False
+    futures_api_ok = False
+
+    if secrets_cfg["USE_BINANCE_API"]:
+        known_coins = all_coins | set(prices.keys())
+        (
+            api_snap,
+            api_dual,
+            api_dual_orders,
+            dci_api_ok,
+            futures_wallet_api,
+            futures_api_ok,
+        ) = fetch_all_binance_accounts(resolved_accounts, known_coins=known_coins)
+        if api_snap is not None:
+            api_connected = True
+            wallet_snapshot = api_snap
+            open_dual_holdings = api_dual or {}
+
+    liquid_qty = defaultdict(float)
+    purchased_qty = defaultdict(float)
+    cost_basis_usd = defaultdict(float)
+    locked_qty = defaultdict(float)
+    locked_purchased_qty = defaultdict(float)
+    locked_cost_usd = defaultdict(float)
+    realized_pnl_usd = defaultdict(float)
+    rewards_qty = defaultdict(float)
+    futures_pnl = defaultdict(float)
+    futures_breakdown = defaultdict(lambda: defaultdict(float))
+    trade_history = []
+
+    def total_qty(coin):
+        return liquid_qty[coin] + locked_qty[coin]
+
+    def total_purch_qty(coin):
+        return purchased_qty[coin] + locked_purchased_qty[coin]
+
+    def total_cost(coin):
+        return cost_basis_usd[coin] + locked_cost_usd[coin]
+
+    def pure_buy_avg(coin):
+        if coin in STABLECOINS:
+            return 1.0
+        c, p = total_cost(coin), total_purch_qty(coin)
+        return (c / p) if (c >= 0.01 and p > 1e-12) else 0.0
+
+    def net_breakeven_avg(coin):
+        if coin in STABLECOINS:
+            return 1.0
+        c, q = total_cost(coin), total_qty(coin)
+        return (c / q) if (c >= 0.01 and q > 1e-12) else 0.0
+
+    def consume_liquid(coin, qty):
+        if qty <= 0:
+            return 0.0, 0.0, 0.0
+        avail = liquid_qty[coin]
+        take = min(qty, max(0.0, avail))
+        if take <= 1e-12:
+            return 0.0, 0.0, 0.0
+        ratio = take / avail
+        taken_p = purchased_qty[coin] * ratio
+        taken_c = cost_basis_usd[coin] * ratio
+        liquid_qty[coin] = max(0.0, avail - take)
+        purchased_qty[coin] = max(0.0, purchased_qty[coin] - taken_p)
+        cost_basis_usd[coin] = max(0.0, cost_basis_usd[coin] - taken_c)
+        return take, taken_p, taken_c
+
+    def add_buy(time_str, src_type, coin, prin_qty, int_qty, usd_cost, remark=""):
+        if not coin:
+            return
+        all_coins.add(coin)
+        total_in = prin_qty + int_qty
+        if total_in <= 0:
+            return
+        if coin in STABLECOINS:
+            liquid_qty[coin] += total_in
+            purchased_qty[coin] += total_in
+            cost_basis_usd[coin] += total_in
+            return
+        liquid_qty[coin] += total_in
+        purchased_qty[coin] += prin_qty
+        cost_basis_usd[coin] += usd_cost
+        rewards_qty[coin] += int_qty
+        trade_history.append({
+            "Time": time_str,
+            "Type": src_type,
+            "Action": "BUY / ACQUIRE",
+            "Coin": coin,
+            "Quantity": total_in,
+            "Unit_Price_USD": (usd_cost / prin_qty) if prin_qty > 1e-12 else 0.0,
+            "Total_USD": usd_cost,
+            "Realized_PnL_USD": 0.0,
+            "Remark": remark,
+        })
+
+    def add_sell(time_str, src_type, coin, qty, usd_proceeds, remark=""):
+        if not coin or qty <= 0:
+            return
+        all_coins.add(coin)
+        if coin in STABLECOINS:
+            consume_liquid(coin, qty)
+            return
+        taken_q, _, removed_cost = consume_liquid(coin, qty)
+        pnl = usd_proceeds - removed_cost
+        realized_pnl_usd[coin] += pnl
+        trade_history.append({
+            "Time": time_str,
+            "Type": src_type,
+            "Action": "SELL / DISPOSE",
+            "Coin": coin,
+            "Quantity": taken_q if taken_q > 0 else qty,
+            "Unit_Price_USD": (usd_proceeds / qty) if qty > 0 else 0.0,
+            "Total_USD": usd_proceeds,
+            "Realized_PnL_USD": pnl,
+            "Remark": remark,
+        })
+
+    events = []
+    csv_open_dual_orders = []
+    csv_subscribed_dual = defaultdict(float)
+    now_local_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    # 先以「訂單本身不變欄位」跨檔去重，若同一筆訂單在舊檔為 Subscribed、新檔已為 Settled，優先保留 Settled
+    dedup_dual_orders = {}
+    for path in dual_files:
+        if not path or not os.path.exists(path):
+            continue
+        with open(path, mode="r", encoding="utf-8-sig") as f:
+            for r in csv.DictReader(f):
+                status = str(r.get("状态", "")).strip()
+                order_type = str(r.get("订单类型", "")).strip()
+                product = str(r.get("产品", "")).strip()
+                sub_dt = normalize_dt(r.get("订阅日期", ""))
+                settle_dt = normalize_dt(r.get("结算日期", ""))
+                target_p = parse_number(r.get("目标价格", "")) or 0.0
+                settle_p = parse_number(r.get("结算价格", "")) or 0.0
+                sub_amt, sub_coin = parse_amt_coin(r.get("认购金额", ""))
+                settle_amt, settle_coin = parse_amt_coin(r.get("结算金额", ""))
+
+                order_key = (product, order_type, sub_dt, settle_dt, sub_coin, round(sub_amt, 8), round(target_p, 8))
+                record = {
+                    "status": status,
+                    "order_type": order_type,
+                    "product": product,
+                    "sub_dt": sub_dt,
+                    "settle_dt": settle_dt,
+                    "target_p": target_p,
+                    "settle_p": settle_p,
+                    "sub_amt": sub_amt,
+                    "sub_coin": sub_coin,
+                    "settle_amt": settle_amt,
+                    "settle_coin": settle_coin,
+                }
+                existing = dedup_dual_orders.get(order_key)
+                if existing is None or (existing["status"] != "Settled" and status == "Settled"):
+                    dedup_dual_orders[order_key] = record
+
+    for rec in dedup_dual_orders.values():
+        status = rec["status"]
+        order_type = rec["order_type"]
+        product = rec["product"]
+        sub_dt = rec["sub_dt"]
+        settle_dt = rec["settle_dt"]
+        target_p = rec["target_p"]
+        settle_p = rec["settle_p"]
+        sub_amt = rec["sub_amt"]
+        sub_coin = rec["sub_coin"]
+        settle_amt = rec["settle_amt"]
+        settle_coin = rec["settle_coin"]
+
+        if sub_coin:
+            all_coins.add(sub_coin)
+        if settle_coin:
+            all_coins.add(settle_coin)
+
+        if status == "Subscribed":
+            if settle_dt and settle_dt <= now_local_str:
+                continue
+            csv_open_dual_orders.append({
+                "account": "CSV",
+                "product": product,
+                "order_type": order_type,
+                "sub_dt": sub_dt,
+                "settle_dt": settle_dt,
+                "sub_amt": sub_amt,
+                "sub_coin": sub_coin,
+                "target_p": target_p,
+            })
+            if sub_coin and sub_amt > 0:
+                csv_subscribed_dual[sub_coin] += sub_amt
+            continue
+
+        if status != "Settled" or not settle_coin:
+            continue
+
+        if order_type == "Buy Low" and settle_coin not in STABLECOINS:
+            prin_qty = (sub_amt / target_p) if target_p > 0 else settle_amt
+            prin_qty = min(prin_qty, settle_amt)
+            int_qty = max(0.0, settle_amt - prin_qty)
+            events.append({
+                "time": settle_dt,
+                "kind": "BUY",
+                "src": f"Dual_BuyLow_{product}",
+                "coin": settle_coin,
+                "prin_qty": prin_qty,
+                "int_qty": int_qty,
+                "usd_cost": sub_amt,
+                "remark": f"Sub {sub_dt} | {sub_amt} {sub_coin} @ target {target_p} (settle {settle_p})",
+            })
+        elif order_type == "Sell High" and settle_coin in STABLECOINS:
+            events.append({
+                "time": settle_dt,
+                "kind": "SELL",
+                "src": f"Dual_SellHigh_Exercised_{product}",
+                "coin": sub_coin,
+                "sell_qty": sub_amt,
+                "usd_proceeds": settle_amt,
+                "remark": f"Sub {sub_dt} | {sub_amt} {sub_coin} @ target {target_p} -> {settle_amt:.4f} {settle_coin}",
+            })
+        elif order_type == "Sell High" and settle_coin not in STABLECOINS:
+            prin_qty = min(sub_amt, settle_amt)
+            int_qty = max(0.0, settle_amt - prin_qty)
+            if int_qty > 1e-12:
+                events.append({
+                    "time": settle_dt,
+                    "kind": "BUY",
+                    "src": f"Dual_SellHigh_Yield_{product}",
+                    "coin": settle_coin,
+                    "prin_qty": 0.0,
+                    "int_qty": int_qty,
+                    "usd_cost": 0.0,
+                    "remark": f"Sub {sub_dt} | Unexercised yield (target {target_p})",
+                })
+
+    if dci_api_ok:
+        open_dual_orders = api_dual_orders
+    else:
+        open_dual_orders = csv_open_dual_orders
+        if csv_subscribed_dual:
+            open_dual_holdings = dict(csv_subscribed_dual)
+            if api_connected and isinstance(wallet_snapshot, dict):
+                for c, d_amt in csv_subscribed_dual.items():
+                    wallet_snapshot[c] = wallet_snapshot.get(c, 0.0) + d_amt
+
+    seen_disc = set()
+    for path in discount_files:
+        if not path or not os.path.exists(path):
+            continue
+        with open(path, mode="r", encoding="utf-8-sig") as f:
+            for r in csv.DictReader(f):
+                settle_dt = normalize_dt(r.get("结算日期", ""))
+                sub_dt = normalize_dt(r.get("订阅日期", ""))
+                pair = str(r.get("交易对", "")).strip()
+                sub_amt, sub_coin = parse_amt_coin(r.get("认购金额", ""))
+                target_p, _ = parse_amt_coin(r.get("目标买入价格", ""))
+                settle_raw = str(r.get("结算金额", "")).strip()
+                if not settle_raw or settle_raw.lower() == "nan":
+                    continue
+
+                dedup_key = (pair, sub_dt, settle_dt, sub_coin, round(sub_amt, 8), settle_raw)
+                if dedup_key in seen_disc:
+                    continue
+                seen_disc.add(dedup_key)
+
+                target_coin = pair.split("/")[0].upper() if "/" in pair else "ETH"
+                if sub_coin:
+                    all_coins.add(sub_coin)
+                all_coins.add(target_coin)
+
+                asset_qty = 0.0
+                stable_back = 0.0
+                for part in settle_raw.split("/"):
+                    val, c = parse_amt_coin(part)
+                    if not c:
+                        continue
+                    all_coins.add(c)
+                    if c in STABLECOINS:
+                        stable_back += val
+                    else:
+                        asset_qty += val
+
+                if asset_qty > 0:
+                    used_stable = max(0.0, sub_amt - stable_back) if stable_back > 0 else sub_amt
+                    prin_qty = min(asset_qty, used_stable / target_p) if target_p > 0 else asset_qty
+                    int_qty = max(0.0, asset_qty - prin_qty)
+                    events.append({
+                        "time": settle_dt,
+                        "kind": "BUY",
+                        "src": f"DiscountBuy_{pair}",
+                        "coin": target_coin,
+                        "prin_qty": prin_qty,
+                        "int_qty": int_qty,
+                        "usd_cost": used_stable,
+                        "remark": f"Sub {sub_dt} | {used_stable:.4f} USD @ target {target_p}",
+                    })
+
+    # 交易流水解析引擎
+    non_struct_rows = [
+        r for r in tx_rows
+        if not re.search(r"dual|discount", r["op"], flags=re.IGNORECASE)
+    ]
+    grouped_tx = defaultdict(list)
+    for r in non_struct_rows:
+        acc_lower, op, coin, chg = r["account"].lower(), r["op"], r["coin"], r["change"]
+        if any(k in acc_lower for k in ("futures", "合约", "合約")) or any(k in op for k in FUTURES_KEYWORDS):
+            if any(k in op for k in ("Transfer", "划转", "劃轉")):
+                continue
+            futures_pnl[coin] += chg
+            op_low = op.lower()
+            if "funding" in op_low or "资金" in op or "資金" in op:
+                futures_breakdown[coin]["funding_fee"] += chg
+            elif any(k in op for k in FEE_KEYWORDS):
+                futures_breakdown[coin]["commission"] += chg
+            else:
+                futures_breakdown[coin]["realized_pnl"] += chg
+            continue
+        if any(k in op for k in IGNORE_LOAN_KEYWORDS):
+            continue
+        if any(k in op for k in SKIP_PRINCIPAL_KEYWORDS) and not any(k in op.lower() for k in ("interest", "reward", "收益", "利息", "分发", "分發")):
+            continue
+        grouped_tx[(r["time"], r["op"], r["remark"])].append(r)
+
+    for (t_str, op, remark), grp in grouped_tx.items():
+        net_chg = defaultdict(float)
+        fee_usd = 0.0
+        for r in grp:
+            if any(k in r["op"] for k in FEE_KEYWORDS):
+                f_qty = abs(r["change"])
+                if r["coin"] in STABLECOINS:
+                    fee_usd += f_qty
+                else:
+                    _, _, f_cost = consume_liquid(r["coin"], f_qty)
+                    fee_usd += f_cost
+            else:
+                net_chg[r["coin"]] += r["change"]
+
+        outflows = {c: abs(v) for c, v in net_chg.items() if v < -1e-12}
+        inflows = {c: v for c, v in net_chg.items() if v > 1e-12}
+
+        if outflows and inflows:
+            stable_out = sum(q for c, q in outflows.items() if c in STABLECOINS)
+            stable_in = sum(q for c, q in inflows.items() if c in STABLECOINS)
+            if stable_out > 0 and stable_in == 0:
+                total_cost_tx = stable_out + fee_usd
+                est_vals = {c: q * prices.get(c, 1.0) for c, q in inflows.items()}
+                sum_est = sum(est_vals.values())
+                for in_c, in_q in inflows.items():
+                    w = (est_vals[in_c] / sum_est) if (sum_est > 0 and len(inflows) > 1) else (1.0 / len(inflows))
+                    events.append({
+                        "time": t_str, "kind": "BUY", "src": op, "coin": in_c,
+                        "prin_qty": in_q, "int_qty": 0.0, "usd_cost": total_cost_tx * w,
+                        "remark": remark or f"Spent {total_cost_tx * w:.4f} USD"
+                    })
+            elif stable_in > 0 and stable_out == 0:
+                net_proc = max(0.0, stable_in - fee_usd)
+                est_vals = {c: q * prices.get(c, 1.0) for c, q in outflows.items()}
+                sum_est = sum(est_vals.values())
+                for out_c, out_q in outflows.items():
+                    w = (est_vals[out_c] / sum_est) if (sum_est > 0 and len(outflows) > 1) else (1.0 / len(outflows))
+                    events.append({
+                        "time": t_str, "kind": "SELL", "src": op, "coin": out_c,
+                        "sell_qty": out_q, "usd_proceeds": net_proc * w,
+                        "remark": remark or f"Received {net_proc * w:.4f} USD"
+                    })
+            else:
+                total_transferred_usd = 0.0
+                for out_c, out_q in outflows.items():
+                    _, _, val_usd = consume_liquid(out_c, out_q)
+                    if val_usd <= 0 and out_c not in STABLECOINS and prices.get(out_c, 0.0) > 0:
+                        val_usd = out_q * prices[out_c]
+                    total_transferred_usd += val_usd
+                est_vals = {c: q * prices.get(c, 1.0) for c, q in inflows.items()}
+                sum_est = sum(est_vals.values())
+                for in_c, in_qty in inflows.items():
+                    w = (est_vals[in_c] / sum_est) if (sum_est > 0 and len(inflows) > 1) else (1.0 / len(inflows))
+                    events.append({
+                        "time": t_str, "kind": "BUY", "src": op, "coin": in_c,
+                        "prin_qty": in_qty, "int_qty": 0.0, "usd_cost": (total_transferred_usd + fee_usd) * w,
+                        "remark": remark or "Crypto-to-Crypto Swap"
+                    })
+        elif inflows and not outflows:
+            is_reward = any(k.lower() in op.lower() for k in REWARD_KEYWORDS)
+            is_c2c_fiat = any(k.lower() in op.lower() for k in C2C_FIAT_KEYWORDS)
+            is_deposit = any(k in op for k in DEPOSIT_KEYWORDS)
+            for in_c, in_q in inflows.items():
+                if in_c in STABLECOINS:
+                    continue
+                if is_reward:
+                    events.append({
+                        "time": t_str, "kind": "BUY", "src": op, "coin": in_c,
+                        "prin_qty": 0.0, "int_qty": in_q, "usd_cost": 0.0,
+                        "remark": remark or "Earn / On-Chain Interest & Reward"
+                    })
+                elif is_c2c_fiat:
+                    override_usd = float(FIAT_BUY_COST_OVERRIDES.get(t_str, 0.0))
+                    events.append({
+                        "time": t_str, "kind": "BUY", "src": op, "coin": in_c,
+                        "prin_qty": in_q, "int_qty": 0.0, "usd_cost": override_usd,
+                        "remark": remark or ("C2C / Fiat Buy (Manual USD Cost)" if override_usd > 0 else "C2C / Fiat Buy (Unrecorded Fiat Cost)")
+                    })
+                elif is_deposit:
+                    override_usd = float(FIAT_BUY_COST_OVERRIDES.get(t_str, 0.0))
+                    events.append({
+                        "time": t_str, "kind": "BUY", "src": op, "coin": in_c,
+                        "prin_qty": in_q, "int_qty": 0.0, "usd_cost": override_usd,
+                        "remark": remark or "External Deposit"
+                    })
+        elif outflows and not inflows:
+            is_withdraw = any(k in op for k in WITHDRAW_KEYWORDS)
+            for out_c, out_q in outflows.items():
+                if out_c in STABLECOINS:
+                    continue
+                if is_withdraw:
+                    p_usd = prices.get(out_c, 0.0)
+                    events.append({
+                        "time": t_str, "kind": "SELL", "src": op, "coin": out_c,
+                        "sell_qty": out_q, "usd_proceeds": out_q * p_usd,
+                        "remark": remark or "Withdraw / Spend"
+                    })
+
+    events.sort(key=lambda x: (x["time"], 0 if x["kind"] == "BUY" else 1))
+    for ev in events:
+        if ev["kind"] == "BUY":
+            add_buy(
+                ev["time"], ev["src"], ev["coin"],
+                ev["prin_qty"], ev["int_qty"], ev["usd_cost"], ev.get("remark", "")
+            )
+        elif ev["kind"] == "SELL":
+            add_sell(
+                ev["time"], ev["src"], ev["coin"],
+                ev["sell_qty"], ev["usd_proceeds"], ev.get("remark", "")
+            )
+
+    if isinstance(wallet_snapshot, dict) and wallet_snapshot:
+        target_coins = all_coins | set(wallet_snapshot.keys())
+        for coin in target_coins:
+            all_coins.add(coin)
+            snap_total = wallet_snapshot.get(coin, 0.0)
+            if coin in STABLECOINS:
+                liquid_qty[coin] = snap_total
+                purchased_qty[coin] = snap_total
+                cost_basis_usd[coin] = snap_total
+                locked_qty[coin] = 0.0
+                locked_purchased_qty[coin] = 0.0
+                locked_cost_usd[coin] = 0.0
+                continue
+
+            open_dual = min(snap_total, open_dual_holdings.get(coin, 0.0))
+            target_liq = max(0.0, snap_total - open_dual)
+
+            curr_total = liquid_qty[coin] + locked_qty[coin]
+            if curr_total > 1e-12:
+                total_p = purchased_qty[coin] + locked_purchased_qty[coin]
+                total_c = cost_basis_usd[coin] + locked_cost_usd[coin]
+                if snap_total < curr_total:
+                    adj_p = total_p * (snap_total / curr_total)
+                    adj_c = total_c * (snap_total / curr_total)
+                else:
+                    adj_p = total_p
+                    adj_c = total_c
+                    rewards_qty[coin] += (snap_total - curr_total)
+            else:
+                adj_p = snap_total
+                adj_c = 0.0
+
+            liq_ratio = (target_liq / snap_total) if snap_total > 1e-12 else 0.0
+            lock_ratio = 1.0 - liq_ratio
+
+            liquid_qty[coin] = target_liq
+            purchased_qty[coin] = adj_p * liq_ratio
+            cost_basis_usd[coin] = adj_c * liq_ratio
+
+            locked_qty[coin] = open_dual
+            locked_purchased_qty[coin] = adj_p * lock_ratio
+            locked_cost_usd[coin] = adj_c * lock_ratio
+    elif open_dual_holdings:
+        for coin, d_amt in open_dual_holdings.items():
+            if coin in STABLECOINS:
+                continue
+            curr_liq = liquid_qty[coin]
+            take_lock = min(curr_liq, d_amt)
+            if take_lock > 1e-12 and curr_liq > 1e-12:
+                ratio = take_lock / curr_liq
+                mov_p = purchased_qty[coin] * ratio
+                mov_c = cost_basis_usd[coin] * ratio
+                liquid_qty[coin] = curr_liq - take_lock
+                purchased_qty[coin] -= mov_p
+                cost_basis_usd[coin] -= mov_c
+                locked_qty[coin] += take_lock
+                locked_purchased_qty[coin] += mov_p
+                locked_cost_usd[coin] += mov_c
+
+    summary_rows = []
+    mode_label = "API 即時全帳戶校準" if api_connected else "純 CSV 歷史推算"
+    print(f"\n=== 全幣種損益統計摘要（{mode_label}）===")
+    for coin in sorted(all_coins):
+        mapped_coin, is_ld = resolve_ld_token(coin, all_coins)
+        if coin in STABLECOINS or (is_ld and mapped_coin in STABLECOINS):
+            continue
+        q = total_qty(coin)
+        r_qty = rewards_qty[coin]
+        c_usd = total_cost(coin)
+        r_pnl = realized_pnl_usd[coin]
+        p_now = prices.get(coin, 0.0)
+        p_src = price_sources.get(coin, "無報價")
+        u_pnl = (q * p_now) - c_usd
+
+        summary_rows.append({
+            "Coin": coin,
+            "Total_Qty": round(q, 10),
+            "Liquid_Qty": round(liquid_qty[coin], 10),
+            "Locked_Dual_Qty": round(locked_qty[coin], 10),
+            "Rewards_Qty": round(r_qty, 10),
+            "Cost_Basis_USD": round(c_usd, 6),
+            "Pure_Buy_Avg_USD": round(pure_buy_avg(coin), 6),
+            "Net_Breakeven_Avg_USD": round(net_breakeven_avg(coin), 6),
+            "Current_Price_USD": round(p_now, 6),
+            "Price_Source": p_src,
+            "Realized_PnL_USD": round(r_pnl, 6),
+            "Unrealized_PnL_USD": round(u_pnl, 6),
+        })
+
+        if ONLY_ACTIVE_COINS and (q <= 1e-12 and abs(r_pnl) <= 1e-6 and r_qty <= 1e-12):
+            continue
+        print(f"\n【{coin}】")
+        print(f"  真實總持倉數量     : {q:.10f} {coin}（可用/活期 {liquid_qty[coin]:.10f} + 雙幣鎖倉 {locked_qty[coin]:.6f}）")
+        print(f"  累積賺取免費幣息   : +{r_qty:.10f} {coin}")
+        print(f"  純買入平均價格     : {pure_buy_avg(coin):,.2f} USD")
+        print(f"  含息損益兩平價格   : {net_breakeven_avg(coin):,.2f} USD")
+        print(f"  目前市場即時現價   : {p_now:,.2f} USD（來源：{p_src}）")
+        print(f"  歷史賣出已實現盈虧 : {r_pnl:+,.2f} USD")
+        print(f"  目前持倉未實現盈虧 : {u_pnl:+,.2f} USD")
+
+    # 彙整並印出合約帳戶損益統計（CSV 歷史已實現盈虧/資金費率 + API 即時合約餘額/未實現盈虧）
+    futures_coins = sorted(set(futures_pnl.keys()) | set(futures_wallet_api.keys()))
+    futures_rows = []
+    for f_coin in futures_coins:
+        csv_fpnl = futures_pnl.get(f_coin, 0.0)
+        api_fbal = futures_wallet_api.get(f_coin, {}).get("balance", 0.0)
+        api_funpnl = futures_wallet_api.get(f_coin, {}).get("unrealized_pnl", 0.0)
+        if abs(csv_fpnl) <= 1e-8 and abs(api_fbal) <= 1e-8 and abs(api_funpnl) <= 1e-8:
+            continue
+        p_now = prices.get(f_coin, 1.0 if f_coin in STABLECOINS else 0.0)
+        est_usd = (api_fbal + api_funpnl) * p_now
+        futures_rows.append({
+            "Coin": f_coin,
+            "CSV_Realized_And_Funding_PnL": round(csv_fpnl, 8),
+            "API_Wallet_Balance": round(api_fbal, 8),
+            "API_Unrealized_PnL": round(api_funpnl, 8),
+            "Current_Price_USD": round(p_now, 6),
+            "Estimated_Total_Value_USD": round(est_usd, 6),
+        })
+
+    if futures_rows:
+        print("\n=== 合約帳戶損益統計（Futures）===")
+        for fr in futures_rows:
+            f_coin = fr["Coin"]
+            bd = futures_breakdown[f_coin]
+            print(f"\n【合約 - {f_coin}】")
+            print(
+                f"  歷史已實現總淨盈虧 : {fr['CSV_Realized_And_Funding_PnL']:+,.6f} {f_coin} "
+                f"（交易盈虧 {bd['realized_pnl']:+,.6f}｜資金費率 {bd['funding_fee']:+,.6f}｜手續費 {bd['commission']:+,.6f}）"
+            )
+            if futures_api_ok:
+                print(
+                    f"  目前合約錢包餘額   : {fr['API_Wallet_Balance']:,.6f} {f_coin}"
+                    f"（未實現盈虧 {fr['API_Unrealized_PnL']:+,.6f} {f_coin}｜估值約 ${fr['Estimated_Total_Value_USD']:,.2f} USD）"
+                )
+
+    exported_paths = export_csv_reports(EXPORT_FOLDER, summary_rows, trade_history, futures_rows=futures_rows)
+    print(f"\n[匯出完成] 已輸出至 ./{EXPORT_FOLDER} ：")
+    for ep in exported_paths:
+        print(f"  - {ep}")
+
+    open_dual_orders.sort(key=lambda x: (x["settle_dt"], x["sub_dt"]))
+    dual_src_label = "幣安 API 即時同步" if dci_api_ok else "CSV 推算（已過濾到期訂單）"
+    if open_dual_orders:
+        print(f"\n=== 目前狀態為 Subscribed（持倉中）的雙幣訂單（{dual_src_label}）：{len(open_dual_orders)} 筆 ===")
+        show_acc_prefix = len(resolved_accounts) > 1
+        for o in open_dual_orders:
+            acc_tag = f"[{o.get('account', '主帳戶')}] " if show_acc_prefix else ""
+            print(f"  {acc_tag}{o['sub_dt']} -> {o['settle_dt']} | {o['product']} {o['order_type']} | {o['sub_amt']} {o['sub_coin']} @ {o['target_p']}")
+
+
+if __name__ == "__main__":
+    main()
