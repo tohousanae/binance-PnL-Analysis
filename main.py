@@ -20,7 +20,7 @@ SECRETS_EXAMPLE_FILE = "secrets.example.json"
 IMPORT_FOLDER = "import"
 EXPORT_FOLDER = "export"
 
-# 是否啟用幣安 API 讀取即時錢包餘額與進行中雙幣持倉（唯讀權限即可）
+# 是否啟用幣安 API 讀取即時錢包餘額與進行中雙幣／折價買幣持倉（唯讀權限即可）
 USE_BINANCE_API = False
 
 # 抓不到幣安即時行情（離線／逾時）時的備援預設價格（USD）；若不想套用預設價可改為 {}
@@ -341,12 +341,13 @@ def resolve_ld_token(asset, known_coins=None):
 
 def fetch_single_account_snapshot(account_name, api_key, api_secret, known_coins=None):
     """
-    透過幣安唯讀 API 讀取單一帳戶的現貨、資金、賺幣活期/定期、進行中雙幣與合約錢包餘額。
+    透過幣安唯讀 API 讀取單一帳戶的現貨、資金、賺幣活期/定期、進行中雙幣、進行中折價買幣與合約錢包餘額。
     """
     known = set(known_coins or set()) | STABLECOINS
     snap = defaultdict(float)
     open_dual = defaultdict(float)
     api_dual_orders = []
+    api_discount_orders = []
     futures_wallet = defaultdict(lambda: {"balance": 0.0, "unrealized_pnl": 0.0})
 
     # 1. 現貨帳戶
@@ -479,6 +480,55 @@ def fetch_single_account_snapshot(account_name, api_key, api_secret, known_coins
     except Exception as exc:
         dci_err_msg = str(exc)
 
+    # 5.5 進行中折價買幣（Discount Buy / Accumulator）
+    try:
+        page = 1
+        while True:
+            acc_res = binance_signed_get(
+                "/sapi/v1/accumulator/product/position/list",
+                {"pageSize": 100, "pageIndex": page},
+                api_key,
+                api_secret,
+            )
+            alist = acc_res.get("list") or acc_res.get("rows") or []
+            for pos in alist:
+                p_status = str(pos.get("purchaseStatus") or pos.get("status") or "").upper()
+                if p_status in TERMINAL_DCI_STATUSES:
+                    continue
+                inv_coin = str(
+                    pos.get("investAsset") or pos.get("investCoin") or pos.get("depositAsset") or ""
+                ).upper()
+                target_coin = str(
+                    pos.get("targetAsset") or pos.get("exercisedCoin") or ""
+                ).upper()
+                amt = float(
+                    pos.get("depositAmount") or pos.get("investAmount") or pos.get("subscriptionAmount") or 0.0
+                )
+                strike_p = float(pos.get("strikePrice") or 0.0)
+                ko_p = float(pos.get("knockoutPrice") or pos.get("knockOutPrice") or 0.0)
+                sub_dt = ts_ms_to_local_str(pos.get("createTimestamp"))
+                settle_dt = ts_ms_to_local_str(pos.get("settleDate"))
+                pair = f"{target_coin}/{inv_coin}" if target_coin and inv_coin else (target_coin or inv_coin)
+
+                if inv_coin and amt > 0:
+                    open_dual[inv_coin] += amt
+                    snap[inv_coin] += amt
+                    api_discount_orders.append({
+                        "account": account_name,
+                        "pair": pair,
+                        "sub_dt": sub_dt,
+                        "settle_dt": settle_dt,
+                        "sub_amt": amt,
+                        "sub_coin": inv_coin,
+                        "strike_p": strike_p,
+                        "knockout_p": ko_p,
+                    })
+            if len(alist) < 100:
+                break
+            page += 1
+    except Exception:
+        pass
+
     # 6. 合約帳戶即時餘額與未實現盈虧（U本位 + 幣本位，若 API Key 未勾選合約權限則自動略過）
     futures_api_ok = False
     try:
@@ -518,6 +568,7 @@ def fetch_single_account_snapshot(account_name, api_key, api_secret, known_coins
         "snap": dict(snap),
         "open_dual": dict(open_dual),
         "api_dual_orders": api_dual_orders,
+        "api_discount_orders": api_discount_orders,
         "dci_api_ok": dci_api_ok,
         "dci_err_msg": dci_err_msg,
         "flex_count": flex_count,
@@ -533,11 +584,12 @@ def fetch_all_binance_accounts(accounts, known_coins=None):
     """
     if not accounts:
         print("[提示] 未設定有效的 BINANCE_API_KEY / BINANCE_API_SECRET，已改用純 CSV 計算。")
-        return None, None, [], False, {}, False
+        return None, None, [], [], False, {}, False
 
     agg_snap = defaultdict(float)
     agg_open_dual = defaultdict(float)
     agg_dual_orders = []
+    agg_discount_orders = []
     agg_futures_wallet = defaultdict(lambda: {"balance": 0.0, "unrealized_pnl": 0.0})
 
     success_accounts = 0
@@ -565,6 +617,7 @@ def fetch_all_binance_accounts(accounts, known_coins=None):
             for c, val in res["open_dual"].items():
                 agg_open_dual[c] += val
             agg_dual_orders.extend(res["api_dual_orders"])
+            agg_discount_orders.extend(res.get("api_discount_orders", []))
             for c, fdata in res["futures_wallet"].items():
                 agg_futures_wallet[c]["balance"] += fdata["balance"]
                 agg_futures_wallet[c]["unrealized_pnl"] += fdata["unrealized_pnl"]
@@ -573,17 +626,18 @@ def fetch_all_binance_accounts(accounts, known_coins=None):
 
     if success_accounts == 0:
         print("[提示] 所有幣安 API 帳戶讀取皆未成功，已自動改用純 CSV 計算。")
-        return None, None, [], False, {}, False
+        return None, None, [], [], False, {}, False
 
     acc_label = f"{success_accounts} 個帳戶" if len(accounts) > 1 else "主帳戶"
     print(
         f"[API 串接成功] 已讀取幣安即時餘額（{acc_label}、共 {len(agg_snap)} 個幣種｜"
-        f"活期 {total_flex} 筆、定期 {total_locked} 筆、雙幣 {len(agg_dual_orders)} 筆）"
+        f"活期 {total_flex} 筆、定期 {total_locked} 筆、雙幣 {len(agg_dual_orders)} 筆、折價買幣 {len(agg_discount_orders)} 筆）"
     )
     return (
         dict(agg_snap),
         dict(agg_open_dual),
         agg_dual_orders,
+        agg_discount_orders,
         any_dci_ok,
         dict(agg_futures_wallet),
         any_futures_ok,
@@ -732,6 +786,7 @@ def main():
     wallet_snapshot = MANUAL_WALLET_SNAPSHOT
     open_dual_holdings = dict(MANUAL_OPEN_DUAL_HOLDINGS)
     api_dual_orders = []
+    api_discount_orders = []
     futures_wallet_api = {}
     api_connected = False
     dci_api_ok = False
@@ -743,6 +798,7 @@ def main():
             api_snap,
             api_dual,
             api_dual_orders,
+            api_discount_orders,
             dci_api_ok,
             futures_wallet_api,
             futures_api_ok,
@@ -1315,6 +1371,17 @@ def main():
         for o in open_dual_orders:
             acc_tag = f"[{o.get('account', '主帳戶')}] " if show_acc_prefix else ""
             print(f"  {acc_tag}{o['sub_dt']} -> {o['settle_dt']} | {o['product']} {o['order_type']} | {o['sub_amt']} {o['sub_coin']} @ {o['target_p']}")
+
+    api_discount_orders.sort(key=lambda x: (x["settle_dt"], x["sub_dt"]))
+    if api_discount_orders:
+        print(f"\n=== 目前持倉中的折價買幣訂單（幣安 API 即時同步）：{len(api_discount_orders)} 筆 ===")
+        show_acc_prefix = len(resolved_accounts) > 1
+        for o in api_discount_orders:
+            acc_tag = f"[{o.get('account', '主帳戶')}] " if show_acc_prefix else ""
+            print(
+                f"  {acc_tag}{o['sub_dt']} -> {o['settle_dt']} | {o['pair']} | "
+                f"{o['sub_amt']} {o['sub_coin']} @ 目標買入 {o['strike_p']} / 敲出 {o['knockout_p']}"
+            )
 
 
 if __name__ == "__main__":
