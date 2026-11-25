@@ -578,7 +578,7 @@ def fetch_all_binance_accounts(accounts, known_coins=None):
     acc_label = f"{success_accounts} 個帳戶" if len(accounts) > 1 else "主帳戶"
     print(
         f"[API 串接成功] 已讀取幣安即時餘額（{acc_label}、共 {len(agg_snap)} 個幣種｜"
-        f"活期 {total_flex} 筆、定期 {total_locked} 筆、API 雙幣 {len(agg_dual_orders)} 筆）"
+        f"活期 {total_flex} 筆、定期 {total_locked} 筆、雙幣 {len(agg_dual_orders)} 筆）"
     )
     return (
         dict(agg_snap),
