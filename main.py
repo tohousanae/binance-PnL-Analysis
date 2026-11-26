@@ -9,7 +9,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from collections import Counter, defaultdict
+from collections import defaultdict
 from datetime import datetime
 
 # ==========================================
@@ -185,11 +185,53 @@ def parse_number(text):
 
 
 def normalize_dt(dt_str):
+    """
+    正規化各種時間格式為 YYYY-MM-DD HH:MM:SS（相容斜線分隔、無補零月日時、ISO 格式）。
+    """
     if not dt_str:
         return ""
-    s = str(dt_str).strip().replace("/", "-")
+    s = str(dt_str).strip()
+    if s.endswith("Z"):
+        s = s[:-1].strip()
+    s = s.replace("T", " ").replace("/", "-")
+    m = re.match(
+        r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\.\d+)?)?$",
+        s,
+    )
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        hh = int(m.group(4)) if m.group(4) is not None else 0
+        mm = int(m.group(5)) if m.group(5) is not None else 0
+        ss = int(m.group(6)) if m.group(6) is not None else 0
+        return f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
     if len(s) == 16:  # YYYY-MM-DD HH:MM -> YYYY-MM-DD HH:MM:00
         s += ":00"
+    return s
+
+
+def normalize_pair(pair_str):
+    return re.sub(r"\s+", "", str(pair_str or "")).replace("-", "/").upper()
+
+
+def normalize_account_category(acc_raw):
+    """
+    將簡中／繁中／英文的幣安錢包帳戶名稱正規化，供跨語系去重比對使用。
+    """
+    s = str(acc_raw or "").strip().lower()
+    if not s:
+        return ""
+    if any(k in s for k in ("spot", "现货", "現貨")):
+        return "SPOT"
+    if any(k in s for k in ("funding", "资金", "資金")):
+        return "FUNDING"
+    if any(k in s for k in ("earn", "理财", "理財", "savings", "staking", "pool")):
+        return "EARN"
+    if any(k in s for k in ("futures", "合约", "合約", "usd-m", "usds-m", "coin-m")):
+        return "FUTURES"
+    if any(k in s for k in ("margin", "杠杆", "槓桿")):
+        return "MARGIN"
+    if any(k in s for k in ("sub", "子账户", "子帳戶")):
+        return "SUBACCOUNT"
     return s
 
 
@@ -255,11 +297,22 @@ def auto_discover_files(base_dir=IMPORT_FOLDER):
         for fn in files:
             if fn.lower().endswith(".zip"):
                 zp = os.path.join(root, fn)
-                target_dir = os.path.join(extract_root, os.path.splitext(fn)[0])
+                safe_zip_dir = re.sub(r'[\\/:*?"<>|]+', "_", os.path.splitext(fn)[0])
+                target_dir = os.path.join(extract_root, safe_zip_dir)
                 if not os.path.exists(target_dir):
                     try:
                         with zipfile.ZipFile(zp, "r") as zf:
-                            zf.extractall(target_dir)
+                            os.makedirs(target_dir, exist_ok=True)
+                            for idx, member in enumerate(zf.infolist()):
+                                if member.is_dir():
+                                    continue
+                                inner_name = os.path.basename(member.filename)
+                                if not inner_name.lower().endswith(".csv"):
+                                    continue
+                                safe_name = re.sub(r'[\\/:*?"<>|]+', "_", inner_name)
+                                out_path = os.path.join(target_dir, f"{idx:03d}_{safe_name}")
+                                with open(out_path, "wb") as out_f:
+                                    out_f.write(zf.read(member))
                     except Exception:
                         pass
 
@@ -687,12 +740,18 @@ def fetch_all_binance_accounts(accounts, known_coins=None):
 
 
 def load_tx_rows(files):
-    file_row_counts = []
-    row_templates = {}
+    """
+    讀取並合併所有交易流水 CSV，具備跨語系（簡中／繁中／英文）自動去重機制：
+    去重鍵值採用 (User_ID, 正規化時間, 正規化帳戶分類, 幣種, 精確變動數量)，
+    不受不同語系的 Operation / Remark / Account 翻譯差異影響。
+    """
+    file_records = []
+    total_raw_rows = 0
+
     for f_idx, path in enumerate(files):
         if not path or not os.path.exists(path):
             continue
-        counts = Counter()
+        grouped_by_sig = defaultdict(list)
         with open(path, mode="r", encoding="utf-8-sig") as f:
             reader = csv.DictReader(f)
             for r_idx, row in enumerate(reader):
@@ -712,40 +771,43 @@ def load_tx_rows(files):
                     chg_val = float(change_raw.replace(",", ""))
                 except ValueError:
                     continue
+
+                total_raw_rows += 1
                 norm_time = normalize_dt(time_raw)
+                user_id = get_col_value(row, ("User_ID", "User ID", "用户ID", "用戶ID", "UID"), 0)
                 account = get_col_value(row, ("Account", "账户", "帳戶"), 2)
+                acc_cat = normalize_account_category(account)
                 op = get_col_value(row, ("Operation", "操作", "类别", "類別"), 3)
                 coin = get_col_value(row, ("Coin", "币种", "幣種", "资产", "資產"), 4).upper()
                 remark = get_col_value(row, ("Remark", "备注", "備註"), 6)
-                sig = (norm_time, account, op, coin, round(chg_val, 10), remark)
-                counts[sig] += 1
-                if sig not in row_templates:
-                    row_templates[sig] = {
-                        "order": (norm_time, f_idx, r_idx),
-                        "time": norm_time,
-                        "account": account,
-                        "op": op,
-                        "coin": coin,
-                        "change": chg_val,
-                        "remark": remark,
-                    }
-        file_row_counts.append(counts)
 
-    merged_counts = Counter()
-    for counts in file_row_counts:
-        for sig, cnt in counts.items():
-            if cnt > merged_counts[sig]:
-                merged_counts[sig] = cnt
+                sig = (user_id, norm_time, acc_cat, coin, round(chg_val, 10))
+                grouped_by_sig[sig].append({
+                    "order": (norm_time, f_idx, r_idx),
+                    "time": norm_time,
+                    "account": account,
+                    "op": op,
+                    "coin": coin,
+                    "change": chg_val,
+                    "remark": remark,
+                })
+        file_records.append(grouped_by_sig)
+
+    all_sigs = set()
+    for g in file_records:
+        all_sigs.update(g.keys())
 
     rows = []
-    for sig, cnt in merged_counts.items():
-        base = row_templates[sig]
-        for dup_i in range(cnt):
+    for sig in all_sigs:
+        # 取包含該簽章筆數最多的單一檔案（既能保留同秒多筆真實相同交易，也能剔除跨檔／跨語系重複列）
+        best_list = max((g[sig] for g in file_records if sig in g), key=len)
+        for dup_i, base in enumerate(best_list):
             item = dict(base)
             item["order"] = (base["order"][0], base["order"][1], base["order"][2], dup_i)
             rows.append(item)
+
     rows.sort(key=lambda x: x["order"])
-    return rows
+    return rows, total_raw_rows
 
 
 def export_csv_reports(export_dir, summary_rows, detail_rows, futures_rows=None):
@@ -818,7 +880,10 @@ def main():
     print(f"[自動掃描 ./{IMPORT_FOLDER}] 交易流水 {len(tx_files)} 檔 | 雙幣投資 {len(dual_files)} 檔 | 折價買幣 {len(discount_files)} 檔")
 
     prices, price_sources = fetch_prices()
-    tx_rows = load_tx_rows(tx_files)
+    tx_rows, raw_tx_count = load_tx_rows(tx_files)
+    if raw_tx_count > 0:
+        dup_tx_removed = raw_tx_count - len(tx_rows)
+        print(f"[交易流水跨語系去重] 原始讀取 {raw_tx_count} 筆 -> 去重後 {len(tx_rows)} 筆（剔除 {dup_tx_removed} 筆重複）")
 
     all_coins = set()
     for r in tx_rows:
@@ -953,8 +1018,9 @@ def main():
     csv_subscribed_dual = defaultdict(float)
     now_local_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    # 雙幣投資歷史 CSV 解析（支援簡中／繁中／英文表頭與狀態正規化）
+    # 雙幣投資歷史 CSV 解析（支援簡中／繁中／英文表頭、狀態與跨語系去重）
     dedup_dual_orders = {}
+    raw_dual_parsed = 0
     for path in dual_files:
         if not path or not os.path.exists(path):
             continue
@@ -967,7 +1033,7 @@ def main():
                 raw_row_cnt += 1
                 status = normalize_dual_status(get_col_value(r, ("状态", "狀態", "Status")))
                 order_type = normalize_dual_order_type(get_col_value(r, ("订单类型", "訂單類型", "Order Type", "Type", "Side")))
-                product = get_col_value(r, ("产品", "產品", "Product", "Pair")).replace("-", "/")
+                product = normalize_pair(get_col_value(r, ("产品", "產品", "Product", "Pair")))
                 sub_dt = normalize_dt(get_col_value(r, ("订阅日期", "訂閱日期", "訂購日期", "申購日期", "Subscription Date", "Subscribe Date")))
                 settle_dt = normalize_dt(get_col_value(r, ("结算日期", "結算日期", "Settlement Date", "Settle Date")))
                 target_p = parse_number(get_col_value(r, ("目标价格", "目標價格", "Target Price", "Strike Price"))) or 0.0
@@ -978,6 +1044,7 @@ def main():
                 if not status or not sub_coin or sub_amt <= 0:
                     continue
                 parsed_row_cnt += 1
+                raw_dual_parsed += 1
 
                 order_key = (product, order_type, sub_dt, settle_dt, sub_coin, round(sub_amt, 8), round(target_p, 8))
                 record = {
@@ -998,6 +1065,9 @@ def main():
                     dedup_dual_orders[order_key] = record
         if raw_row_cnt > 0 and parsed_row_cnt == 0:
             print(f"[警告] 雙幣投資檔案 {os.path.basename(path)} 未能解析任何紀錄，偵測到的表頭為：{headers}")
+
+    if raw_dual_parsed > len(dedup_dual_orders):
+        print(f"[雙幣投資跨語系去重] 原始讀取 {raw_dual_parsed} 筆 -> 去重後 {len(dedup_dual_orders)} 筆（剔除 {raw_dual_parsed - len(dedup_dual_orders)} 筆重複）")
 
     for rec in dedup_dual_orders.values():
         status = rec["status"]
@@ -1086,8 +1156,9 @@ def main():
                 for c, d_amt in csv_subscribed_dual.items():
                     wallet_snapshot[c] = wallet_snapshot.get(c, 0.0) + d_amt
 
-    # 折價買幣歷史 CSV 解析（支援簡中／繁中／英文表頭）
+    # 折價買幣歷史 CSV 解析（支援簡中／繁中／英文表頭與結構化跨語系去重）
     seen_disc = set()
+    raw_disc_settled = 0
     for path in discount_files:
         if not path or not os.path.exists(path):
             continue
@@ -1100,7 +1171,7 @@ def main():
                 raw_row_cnt += 1
                 settle_dt = normalize_dt(get_col_value(r, ("结算日期", "結算日期", "Settlement Date", "Settle Date")))
                 sub_dt = normalize_dt(get_col_value(r, ("订阅日期", "訂閱日期", "訂購日期", "申購日期", "Subscription Date", "Subscribe Date")))
-                pair = get_col_value(r, ("交易对", "交易對", "Pair", "Trading Pair", "Symbol")).replace("-", "/")
+                pair = normalize_pair(get_col_value(r, ("交易对", "交易對", "Pair", "Trading Pair", "Symbol")))
                 sub_amt, sub_coin = parse_amt_coin(get_col_value(r, ("认购金额", "認購金額", "申購金額", "Subscription Amount", "Invest Amount")))
                 target_p, _ = parse_amt_coin(get_col_value(r, ("目标买入价格", "目標買入價格", "Target Buy Price", "Strike Price")))
                 settle_raw = get_col_value(r, ("结算金额", "結算金額", "Settlement Amount", "Settle Amount"))
@@ -1111,7 +1182,22 @@ def main():
                 if not settle_raw or settle_raw.lower() == "nan" or settle_raw in ("-", "--"):
                     continue
 
-                dedup_key = (pair, sub_dt, settle_dt, sub_coin, round(sub_amt, 8), settle_raw)
+                raw_disc_settled += 1
+                asset_qty = 0.0
+                stable_back = 0.0
+                settle_sig_parts = []
+                for part in settle_raw.split("/"):
+                    val, c = parse_amt_coin(part)
+                    if not c:
+                        continue
+                    settle_sig_parts.append((c, round(val, 8)))
+                    if c in STABLECOINS:
+                        stable_back += val
+                    else:
+                        asset_qty += val
+
+                settle_sig_parts.sort()
+                dedup_key = (pair, sub_dt, settle_dt, sub_coin, round(sub_amt, 8), round(target_p, 8), tuple(settle_sig_parts))
                 if dedup_key in seen_disc:
                     continue
                 seen_disc.add(dedup_key)
@@ -1120,18 +1206,8 @@ def main():
                 if sub_coin:
                     all_coins.add(sub_coin)
                 all_coins.add(target_coin)
-
-                asset_qty = 0.0
-                stable_back = 0.0
-                for part in settle_raw.split("/"):
-                    val, c = parse_amt_coin(part)
-                    if not c:
-                        continue
-                    all_coins.add(c)
-                    if c in STABLECOINS:
-                        stable_back += val
-                    else:
-                        asset_qty += val
+                for c_part, _ in settle_sig_parts:
+                    all_coins.add(c_part)
 
                 if asset_qty > 0:
                     used_stable = max(0.0, sub_amt - stable_back) if stable_back > 0 else sub_amt
@@ -1149,6 +1225,9 @@ def main():
                     })
         if raw_row_cnt > 0 and parsed_row_cnt == 0:
             print(f"[警告] 折價買幣檔案 {os.path.basename(path)} 未能解析任何紀錄，偵測到的表頭為：{headers}")
+
+    if raw_disc_settled > len(seen_disc):
+        print(f"[折價買幣跨語系去重] 原始已結算 {raw_disc_settled} 筆 -> 去重後 {len(seen_disc)} 筆（剔除 {raw_disc_settled - len(seen_disc)} 筆重複）")
 
     # 交易流水解析引擎
     non_struct_rows = [
