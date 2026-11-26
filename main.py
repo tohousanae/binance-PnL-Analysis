@@ -41,7 +41,7 @@ FIAT_BUY_COST_OVERRIDES = {}
 MANUAL_WALLET_SNAPSHOT = None
 MANUAL_OPEN_DUAL_HOLDINGS = {}
 
-STABLECOINS = {"USDT", "USDC", "FDUSD", "BUSD", "TUSD", "DAI", "USDP", "BFUSD", "RWUSD", "USD1"}
+STABLECOINS = {"USDT", "USDC", "FDUSD", "BUSD", "TUSD", "DAI", "USDP", "BFUSD", "RWUSD", "USD1", "U"}
 LD_TOKEN_ALIASES = {
     "LD1MBBDOGE": "1MBABYDOGE",
 }
@@ -54,6 +54,7 @@ SKIP_PRINCIPAL_KEYWORDS = (
     "POS savings purchase", "POS savings redemption", "Launchpool Subscription",
     "Launchpool Subscription/Redemption", "RWUSD - Subscription", "RWUSD - Redemption",
     "BFUSD Subscription", "BFUSD Redemption", "Transfer",
+    "Inter-Wallet Transfer", "Pre Auth - Cancel",
     "申购", "申購", "赎回", "贖回", "划转", "劃轉",
 )
 IGNORE_LOAN_KEYWORDS = ("Loan", "Repay", "Borrow", "借币", "借幣", "还币", "還幣")
@@ -67,7 +68,11 @@ REWARD_KEYWORDS = (
 FEE_KEYWORDS = ("Fee", "Commission", "手续费", "手續費")
 DEPOSIT_KEYWORDS = ("Deposit", "充值", "储值", "儲值")
 C2C_FIAT_KEYWORDS = ("C2C", "P2P", "Buy Crypto", "Fiat", "法币", "法幣", "买币", "買幣", "快捷买币", "快捷買幣")
-WITHDRAW_KEYWORDS = ("Withdraw", "提现", "提現", "提领", "提領", "Card - Transaction")
+WITHDRAW_KEYWORDS = ("Withdraw", "提现", "提現", "提领", "提領", "Card - Transaction", "Merchant Acquiring")
+TRADE_LEG_OPS = {
+    "Transaction Buy", "Transaction Spend", "Transaction Sold",
+    "Transaction Revenue", "Transaction Fee", "Fee",
+}
 FUTURES_KEYWORDS = (
     "futures", "Realized Profit and Loss", "Funding Fee", "Insurance Clear",
     "Insurance Fund", "Futures Referral",
@@ -130,9 +135,9 @@ def load_secrets(secrets_path=SECRETS_FILE):
                 continue
             key_val = str(data.get("BINANCE_API_KEY", "")).strip()
             sec_val = str(data.get("BINANCE_API_SECRET", "")).strip()
-            if key_val and "貼上你的" not in key_val:
+            if key_val and key_val.isascii() and "貼上" not in key_val:
                 cfg["BINANCE_API_KEY"] = key_val
-            if sec_val and "貼上你的" not in sec_val:
+            if sec_val and sec_val.isascii() and "貼上" not in sec_val:
                 cfg["BINANCE_API_SECRET"] = sec_val
             if "USE_BINANCE_API" in data:
                 cfg["USE_BINANCE_API"] = bool(data["USE_BINANCE_API"])
@@ -173,14 +178,17 @@ def load_secrets(secrets_path=SECRETS_FILE):
             continue
         if acc.get("enabled", True) is False:
             continue
+        acc_name = str(acc.get("name") or f"帳戶{idx}").strip()
         ak = str(acc.get("api_key") or acc.get("BINANCE_API_KEY") or "").strip()
         sk = str(acc.get("api_secret") or acc.get("BINANCE_API_SECRET") or "").strip()
         if not ak or not sk or "貼上" in ak or "貼上" in sk:
             continue
+        if not (ak.isascii() and sk.isascii()):
+            print(f"[提示] 「{acc_name}」的 API Key 包含非英數字元（可能為預設中文說明），已略過。")
+            continue
         if ak in seen_keys:
             continue
         seen_keys.add(ak)
-        acc_name = str(acc.get("name") or f"帳戶{idx}").strip()
         resolved_accounts.append({
             "name": acc_name,
             "api_key": ak,
@@ -197,7 +205,7 @@ def parse_amt_coin(text):
     s = str(text).strip().replace(",", "")
     if not s or s.lower() == "nan":
         return 0.0, ""
-    m = re.match(r"^([+-]?\d+(?:\.\d+)?)\s*([A-Za-z0-9_]+)$", s)
+    m = re.match(r"^([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*([A-Za-z0-9_]+)$", s)
     if not m:
         return 0.0, ""
     return float(m.group(1)), m.group(2).upper()
@@ -209,7 +217,7 @@ def parse_number(text):
     s = str(text).strip().replace(",", "")
     if not s or s.lower() == "nan":
         return None
-    m = re.search(r"([+-]?\d+(?:\.\d+)?)", s)
+    m = re.search(r"([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", s)
     return float(m.group(1)) if m else None
 
 
@@ -257,6 +265,13 @@ def normalize_dt(dt_str, offset_hours=0):
     return s
 
 
+def parse_dt_safe(dt_str):
+    try:
+        return datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return None
+
+
 def normalize_pair(pair_str):
     return re.sub(r"\s+", "", str(pair_str or "")).replace("-", "/").upper()
 
@@ -276,6 +291,8 @@ def normalize_account_category(acc_raw):
         return "EARN"
     if any(k in s for k in ("futures", "合约", "合約", "usd-m", "usds-m", "coin-m")):
         return "FUTURES"
+    if any(k in s for k in ("strategy", "策略", "网格", "網格")):
+        return "STRATEGY"
     if any(k in s for k in ("margin", "杠杆", "槓桿")):
         return "MARGIN"
     if any(k in s for k in ("sub", "子账户", "子帳戶")):
@@ -405,10 +422,10 @@ def auto_discover_files(base_dir=IMPORT_FOLDER):
             is_disc_name = any(k in low_name for k in ("折价", "折價", "discount", "accumulator"))
             is_disc_header = (
                 any(k in low_header for k in ("目标买入价格", "目標買入價格", "target buy price"))
-                and any(k in low_header for k in ("敲出价格", "敲出價格", "knock-out price", "knockout price"))
+                and any(k in low_header for k in ("敲出价格", "敲出價格", "門檻價", "门槛价", "knock-out price", "knockout price"))
             )
 
-            is_tx_name = any(k in low_name for k in ("交易流水", "资金流水", "資金流水", "transaction", "ledger"))
+            is_tx_name = any(k in low_name for k in ("交易流水", "资金流水", "資金流水", "交易记录", "交易記錄", "transaction", "ledger"))
             is_tx_header = (
                 any(k in low_header for k in ("utc_time", "时间", "時間", "time"))
                 and any(k in low_header for k in ("change", "变更", "變更", "变化", "變化", "变动", "變動"))
@@ -474,6 +491,8 @@ def fetch_prices(fallback_prices=None):
 
 
 def binance_signed_get(path, params=None, api_key="", api_secret="", base_url="https://api.binance.com"):
+    if not (str(api_key).isascii() and str(api_secret).isascii()):
+        raise RuntimeError("API Key 或 Secret 包含非英數字元（可能誤填中文說明文字）")
     query = dict(params or {})
     query["recvWindow"] = 10000
     query["timestamp"] = int(time.time() * 1000)
@@ -854,6 +873,7 @@ def load_tx_rows(files):
                     "order": (norm_time, f_idx, r_idx),
                     "time": norm_time,
                     "account": account,
+                    "acc_cat": acc_cat,
                     "op": op,
                     "coin": coin,
                     "change": chg_val,
@@ -875,6 +895,48 @@ def load_tx_rows(files):
 
     rows.sort(key=lambda x: x["order"])
     return rows, total_raw_rows, utc_converted_files
+
+
+def pair_binance_convert_rows(convert_rows, max_gap_seconds=3):
+    """
+    將 Binance Convert（閃兌）的買入列與賣出列依時間（±3 秒內）與帳戶自動配對，
+    解決幣安匯出時兩筆流水時間戳相差 1 秒導致無法同組的問題。
+    """
+    enriched = []
+    for idx, r in enumerate(convert_rows):
+        enriched.append((parse_dt_safe(r["time"]), idx, r))
+    enriched.sort(key=lambda x: (x[0] or datetime.min, x[1]))
+
+    used = set()
+    paired_groups = []
+    for i, (dt1, idx1, r1) in enumerate(enriched):
+        if i in used:
+            continue
+        best_j = None
+        best_diff = float(max_gap_seconds) + 1.0
+        if dt1 is not None:
+            for j in range(i + 1, len(enriched)):
+                if j in used:
+                    continue
+                dt2, _, r2 = enriched[j]
+                if dt2 is None:
+                    continue
+                diff = (dt2 - dt1).total_seconds()
+                if diff > max_gap_seconds:
+                    break
+                if r1["acc_cat"] == r2["acc_cat"] and r1["remark"] == r2["remark"]:
+                    if (r1["change"] > 0 and r2["change"] < 0) or (r1["change"] < 0 and r2["change"] > 0):
+                        if diff < best_diff:
+                            best_diff = diff
+                            best_j = j
+        used.add(i)
+        if best_j is not None:
+            used.add(best_j)
+            _, _, r2 = enriched[best_j]
+            paired_groups.append((r1["time"], r1["acc_cat"], "Binance Convert", r1["remark"], [r1, r2]))
+        else:
+            paired_groups.append((r1["time"], r1["acc_cat"], "Binance Convert", r1["remark"], [r1]))
+    return paired_groups
 
 
 def export_csv_reports(export_dir, summary_rows, detail_rows, futures_rows=None):
@@ -1038,7 +1100,7 @@ def main():
         return (c / q) if (c >= 0.01 and q > 1e-12) else 0.0
 
     def consume_liquid(coin, qty):
-        if qty <= 0:
+        if qty <= 0 or coin in STABLECOINS:
             return 0.0, 0.0, 0.0
         avail = liquid_qty[coin]
         take = min(qty, max(0.0, avail))
@@ -1051,6 +1113,16 @@ def main():
         purchased_qty[coin] = max(0.0, purchased_qty[coin] - taken_p)
         cost_basis_usd[coin] = max(0.0, cost_basis_usd[coin] - taken_c)
         return take, taken_p, taken_c
+
+    def fee_map_to_usd(fees):
+        tot_fee_usd = 0.0
+        for fc, fq in fees.items():
+            if fc in STABLECOINS:
+                tot_fee_usd += fq
+            else:
+                _, _, f_cost = consume_liquid(fc, fq)
+                tot_fee_usd += f_cost
+        return tot_fee_usd
 
     def add_buy(time_str, src_type, coin, prin_qty, int_qty, usd_cost, remark=""):
         if not coin:
@@ -1085,7 +1157,6 @@ def main():
             return
         all_coins.add(coin)
         if coin in STABLECOINS:
-            consume_liquid(coin, qty)
             return
         taken_q, _, removed_cost = consume_liquid(coin, qty)
         pnl = usd_proceeds - removed_cost
@@ -1128,7 +1199,7 @@ def main():
                 settle_dt = normalize_dt(get_col_value(r, ("结算日期", "結算日期", "Settlement Date", "Settle Date")), offset_hours=tz_offset)
                 target_p = parse_number(get_col_value(r, ("目标价格", "目標價格", "Target Price", "Strike Price"))) or 0.0
                 settle_p = parse_number(get_col_value(r, ("结算价格", "結算價格", "Settlement Price", "Settle Price"))) or 0.0
-                sub_amt, sub_coin = parse_amt_coin(get_col_value(r, ("认购金额", "認購金額", "申購金額", "Subscription Amount", "Invest Amount")))
+                sub_amt, sub_coin = parse_amt_coin(get_col_value(r, ("认购金额", "認購金額", "訂閱金額", "申購金額", "Subscription Amount", "Invest Amount")))
                 settle_amt, settle_coin = parse_amt_coin(get_col_value(r, ("结算金额", "結算金額", "Settlement Amount", "Settle Amount")))
 
                 if not status or not sub_coin or sub_amt <= 0:
@@ -1264,7 +1335,7 @@ def main():
                 settle_dt = normalize_dt(get_col_value(r, ("结算日期", "結算日期", "Settlement Date", "Settle Date")), offset_hours=tz_offset)
                 sub_dt = normalize_dt(get_col_value(r, ("订阅日期", "訂閱日期", "訂購日期", "申購日期", "Subscription Date", "Subscribe Date")), offset_hours=tz_offset)
                 pair = normalize_pair(get_col_value(r, ("交易对", "交易對", "Pair", "Trading Pair", "Symbol")))
-                sub_amt, sub_coin = parse_amt_coin(get_col_value(r, ("认购金额", "認購金額", "申購金額", "Subscription Amount", "Invest Amount")))
+                sub_amt, sub_coin = parse_amt_coin(get_col_value(r, ("认购金额", "認購金額", "訂閱金額", "申購金額", "Subscription Amount", "Invest Amount")))
                 target_p, _ = parse_amt_coin(get_col_value(r, ("目标买入价格", "目標買入價格", "Target Buy Price", "Strike Price")))
                 settle_raw = get_col_value(r, ("结算金额", "結算金額", "Settlement Amount", "Settle Amount"))
 
@@ -1356,11 +1427,14 @@ def main():
         r for r in tx_rows
         if not re.search(r"dual|discount", r["op"], flags=re.IGNORECASE)
     ]
+    convert_rows = [r for r in non_struct_rows if r["op"] == "Binance Convert"]
+    regular_rows = [r for r in non_struct_rows if r["op"] != "Binance Convert"]
+
     grouped_tx = defaultdict(list)
-    for r in non_struct_rows:
+    for r in regular_rows:
         acc_lower, op, coin, chg = r["account"].lower(), r["op"], r["coin"], r["change"]
         if any(k in acc_lower for k in ("futures", "合约", "合約")) or any(k in op for k in FUTURES_KEYWORDS):
-            if any(k in op for k in ("Transfer", "划转", "劃轉")):
+            if any(k in op for k in ("Transfer", "划转", "劃轉", "Margin Swap")):
                 continue
             futures_pnl[coin] += chg
             op_low = op.lower()
@@ -1375,66 +1449,57 @@ def main():
             continue
         if any(k in op for k in SKIP_PRINCIPAL_KEYWORDS) and not any(k in op.lower() for k in ("interest", "reward", "收益", "利息", "分发", "分發", "发放", "發放")):
             continue
-        grouped_tx[(r["time"], r["op"], r["remark"])].append(r)
 
-    for (t_str, op, remark), grp in grouped_tx.items():
+        # 現貨與網格成交（Transaction Buy/Spend/Sold/Revenue/Fee）以 (時間, 帳戶, 備註) 合併三腿流水
+        if op in TRADE_LEG_OPS:
+            grouped_tx[(r["time"], r["acc_cat"], "SPOT_OR_STRATEGY_TRADE", r["remark"])].append(r)
+        else:
+            grouped_tx[(r["time"], r["acc_cat"], op, r["remark"])].append(r)
+
+    # 閃兌（Binance Convert）允許 ±3 秒跨列配對
+    for t_str, acc_cat, op, rem, grp in pair_binance_convert_rows(convert_rows):
+        grouped_tx[(t_str, acc_cat, op, rem)].extend(grp)
+
+    for (t_str, _, op, remark), grp in grouped_tx.items():
         net_chg = defaultdict(float)
-        fee_usd = 0.0
+        fee_by_coin = defaultdict(float)
         for r in grp:
             if any(k in r["op"] for k in FEE_KEYWORDS):
-                f_qty = abs(r["change"])
-                if r["coin"] in STABLECOINS:
-                    fee_usd += f_qty
-                else:
-                    _, _, f_cost = consume_liquid(r["coin"], f_qty)
-                    fee_usd += f_cost
+                fee_by_coin[r["coin"]] += abs(r["change"])
             else:
                 net_chg[r["coin"]] += r["change"]
 
+        # 若手續費直接從買入幣種內扣（如網格買入 ETH 扣 ETH 手續費），直接折減實拿數量
+        for fc, fqty in list(fee_by_coin.items()):
+            if net_chg.get(fc, 0.0) > fqty:
+                net_chg[fc] -= fqty
+                fee_by_coin[fc] = 0.0
+
         outflows = {c: abs(v) for c, v in net_chg.items() if v < -1e-12}
         inflows = {c: v for c, v in net_chg.items() if v > 1e-12}
+        rem_fees = {c: q for c, q in fee_by_coin.items() if q > 1e-12}
 
         if outflows and inflows:
             stable_out = sum(q for c, q in outflows.items() if c in STABLECOINS)
             stable_in = sum(q for c, q in inflows.items() if c in STABLECOINS)
             if stable_out > 0 and stable_in == 0:
-                total_cost_tx = stable_out + fee_usd
-                est_vals = {c: q * prices.get(c, 1.0) for c, q in inflows.items()}
-                sum_est = sum(est_vals.values())
-                for in_c, in_q in inflows.items():
-                    w = (est_vals[in_c] / sum_est) if (sum_est > 0 and len(inflows) > 1) else (1.0 / len(inflows))
-                    events.append({
-                        "time": t_str, "kind": "BUY", "src": op, "coin": in_c,
-                        "prin_qty": in_q, "int_qty": 0.0, "usd_cost": total_cost_tx * w,
-                        "remark": remark or f"Spent {total_cost_tx * w:.4f} USD"
-                    })
+                events.append({
+                    "time": t_str, "kind": "BUY_WITH_STABLE", "src": op,
+                    "inflows": inflows, "stable_out": stable_out, "fees": rem_fees,
+                    "remark": remark or f"Spent {stable_out:.4f} USD",
+                })
             elif stable_in > 0 and stable_out == 0:
-                net_proc = max(0.0, stable_in - fee_usd)
-                est_vals = {c: q * prices.get(c, 1.0) for c, q in outflows.items()}
-                sum_est = sum(est_vals.values())
-                for out_c, out_q in outflows.items():
-                    w = (est_vals[out_c] / sum_est) if (sum_est > 0 and len(outflows) > 1) else (1.0 / len(outflows))
-                    events.append({
-                        "time": t_str, "kind": "SELL", "src": op, "coin": out_c,
-                        "sell_qty": out_q, "usd_proceeds": net_proc * w,
-                        "remark": remark or f"Received {net_proc * w:.4f} USD"
-                    })
+                events.append({
+                    "time": t_str, "kind": "SELL_FOR_STABLE", "src": op,
+                    "outflows": outflows, "stable_in": stable_in, "fees": rem_fees,
+                    "remark": remark or f"Received {stable_in:.4f} USD",
+                })
             else:
-                total_transferred_usd = 0.0
-                for out_c, out_q in outflows.items():
-                    _, _, val_usd = consume_liquid(out_c, out_q)
-                    if val_usd <= 0 and out_c not in STABLECOINS and prices.get(out_c, 0.0) > 0:
-                        val_usd = out_q * prices[out_c]
-                    total_transferred_usd += val_usd
-                est_vals = {c: q * prices.get(c, 1.0) for c, q in inflows.items()}
-                sum_est = sum(est_vals.values())
-                for in_c, in_qty in inflows.items():
-                    w = (est_vals[in_c] / sum_est) if (sum_est > 0 and len(inflows) > 1) else (1.0 / len(inflows))
-                    events.append({
-                        "time": t_str, "kind": "BUY", "src": op, "coin": in_c,
-                        "prin_qty": in_qty, "int_qty": 0.0, "usd_cost": (total_transferred_usd + fee_usd) * w,
-                        "remark": remark or "Crypto-to-Crypto Swap"
-                    })
+                events.append({
+                    "time": t_str, "kind": "SWAP", "src": op,
+                    "outflows": outflows, "inflows": inflows, "fees": rem_fees,
+                    "remark": remark or "Crypto-to-Crypto Swap",
+                })
         elif inflows and not outflows:
             is_reward = any(k.lower() in op.lower() for k in REWARD_KEYWORDS)
             is_c2c_fiat = any(k.lower() in op.lower() for k in C2C_FIAT_KEYWORDS)
@@ -1479,18 +1544,63 @@ def main():
                         "remark": remark or "Withdraw / Spend"
                     })
 
-    events.sort(key=lambda x: (x["time"], 0 if x["kind"] == "BUY" else 1))
+    # 嚴格依時間順序重播（BUY -> SWAP -> SELL），確保幣幣交換能繼承正確的歷史成本
+    kind_order = {"BUY": 0, "BUY_WITH_STABLE": 0, "SWAP": 1, "SELL": 2, "SELL_FOR_STABLE": 2}
+    events.sort(key=lambda x: (x["time"], kind_order.get(x["kind"], 9)))
+
     for ev in events:
-        if ev["kind"] == "BUY":
+        k = ev["kind"]
+        if k == "BUY":
             add_buy(
                 ev["time"], ev["src"], ev["coin"],
                 ev["prin_qty"], ev["int_qty"], ev["usd_cost"], ev.get("remark", "")
             )
-        elif ev["kind"] == "SELL":
+        elif k == "BUY_WITH_STABLE":
+            tot_cost_tx = ev["stable_out"] + fee_map_to_usd(ev["fees"])
+            inflows = ev["inflows"]
+            est_vals = {c: q * prices.get(c, 1.0) for c, q in inflows.items()}
+            sum_est = sum(est_vals.values())
+            for in_c, in_q in inflows.items():
+                w = (est_vals[in_c] / sum_est) if (sum_est > 0 and len(inflows) > 1) else (1.0 / len(inflows))
+                add_buy(
+                    ev["time"], ev["src"], in_c,
+                    in_q, 0.0, tot_cost_tx * w, ev.get("remark", "")
+                )
+        elif k == "SELL":
             add_sell(
                 ev["time"], ev["src"], ev["coin"],
                 ev["sell_qty"], ev["usd_proceeds"], ev.get("remark", "")
             )
+        elif k == "SELL_FOR_STABLE":
+            net_proc = max(0.0, ev["stable_in"] - fee_map_to_usd(ev["fees"]))
+            outflows = ev["outflows"]
+            est_vals = {c: q * prices.get(c, 1.0) for c, q in outflows.items()}
+            sum_est = sum(est_vals.values())
+            for out_c, out_q in outflows.items():
+                w = (est_vals[out_c] / sum_est) if (sum_est > 0 and len(outflows) > 1) else (1.0 / len(outflows))
+                add_sell(
+                    ev["time"], ev["src"], out_c,
+                    out_q, net_proc * w, ev.get("remark", "")
+                )
+        elif k == "SWAP":
+            total_transferred_usd = fee_map_to_usd(ev["fees"])
+            for out_c, out_q in ev["outflows"].items():
+                if out_c in STABLECOINS:
+                    total_transferred_usd += out_q
+                else:
+                    _, _, val_usd = consume_liquid(out_c, out_q)
+                    if val_usd <= 0 and prices.get(out_c, 0.0) > 0:
+                        val_usd = out_q * prices[out_c]
+                    total_transferred_usd += val_usd
+            inflows = ev["inflows"]
+            est_vals = {c: q * prices.get(c, 1.0) for c, q in inflows.items()}
+            sum_est = sum(est_vals.values())
+            for in_c, in_qty in inflows.items():
+                w = (est_vals[in_c] / sum_est) if (sum_est > 0 and len(inflows) > 1) else (1.0 / len(inflows))
+                add_buy(
+                    ev["time"], ev["src"], in_c,
+                    in_qty, 0.0, total_transferred_usd * w, ev.get("remark", "")
+                )
 
     if isinstance(wallet_snapshot, dict) and wallet_snapshot:
         target_coins = all_coins | set(wallet_snapshot.keys())
