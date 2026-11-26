@@ -4,26 +4,29 @@ import hmac
 import json
 import os
 import re
+import shutil
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # ==========================================
-# 1. 敏感資料獨立設定檔、資料夾與行情設定
+# 1. 預設設定與檔案路徑（個人化設定建議直接寫在 secrets.json，日後更新 main.py 免改程式碼）
 # ==========================================
 SECRETS_FILE = "secrets.json"
+CONFIG_FILE = "config.json"
 SECRETS_EXAMPLE_FILE = "secrets.example.json"
 IMPORT_FOLDER = "import"
 EXPORT_FOLDER = "export"
 
-# 是否啟用幣安 API 讀取即時錢包餘額與進行中雙幣／折價買幣持倉（唯讀權限即可）
+# 預設開關（若 secrets.json 或 config.json 有設定，將優先採用設定檔的值）
 USE_BINANCE_API = False
+ONLY_ACTIVE_COINS = True
 
-# 抓不到幣安即時行情（離線／逾時）時的備援預設價格（USD）；若不想套用預設價可改為 {}
+# 抓不到幣安即時行情（離線／逾時）時的備援預設價格（USD）
 FALLBACK_PRICES = {
     "ETH": 1690.21,
     "BTC": 85000.0,
@@ -31,16 +34,12 @@ FALLBACK_PRICES = {
     "XRP": 1.5,
 }
 
-# 選填：若你有透過 C2C / 刷卡買幣（交易流水僅顯示單邊入帳、無扣款 USDT），
-# 可在此依流水時間補填實際花費的 USD 成本，例如：{"2026-05-01 12:00:00": 300.0}
+# 選填：C2C / 刷卡買幣（流水僅顯示單邊入帳）的實際花費 USD 成本對照表
 FIAT_BUY_COST_OVERRIDES = {}
 
 # 純依 CSV 計算時可設為 None；若啟用 API 或手動快照，會自動做全幣種校準與雙幣鎖倉拆分
 MANUAL_WALLET_SNAPSHOT = None
 MANUAL_OPEN_DUAL_HOLDINGS = {}
-
-# 只印出有持倉、有已實現盈虧或有賺息的幣種（設為 False 可印出所有出現過的幣種）
-ONLY_ACTIVE_COINS = True
 
 STABLECOINS = {"USDT", "USDC", "FDUSD", "BUSD", "TUSD", "DAI", "USDP", "BFUSD", "RWUSD", "USD1"}
 LD_TOKEN_ALIASES = {
@@ -78,13 +77,16 @@ FUTURES_KEYWORDS = (
 
 def load_secrets(secrets_path=SECRETS_FILE):
     """
-    從獨立金鑰檔（secrets.json）或環境變數讀取敏感設定（相容單一主帳戶與多子帳戶 ACCOUNTS 陣列）；
-    若 secrets.json 不存在，則建立空白範本 secrets.example.json。
+    從獨立設定檔（secrets.json / config.json）或環境變數讀取敏感金鑰與個人化偏好設定，
+    讓使用者日後直接覆蓋更新 main.py 時也能保留所有個人設定。
     """
     cfg = {
         "BINANCE_API_KEY": os.getenv("BINANCE_API_KEY", "").strip(),
         "BINANCE_API_SECRET": os.getenv("BINANCE_API_SECRET", "").strip(),
         "USE_BINANCE_API": USE_BINANCE_API,
+        "ONLY_ACTIVE_COINS": ONLY_ACTIVE_COINS,
+        "FIAT_BUY_COST_OVERRIDES": dict(FIAT_BUY_COST_OVERRIDES),
+        "FALLBACK_PRICES": dict(FALLBACK_PRICES),
         "ACCOUNTS": [],
     }
 
@@ -93,6 +95,16 @@ def load_secrets(secrets_path=SECRETS_FILE):
             "BINANCE_API_KEY": "貼上你的主帳戶唯讀 API Key",
             "BINANCE_API_SECRET": "貼上你的主帳戶唯讀 API Secret",
             "USE_BINANCE_API": False,
+            "ONLY_ACTIVE_COINS": True,
+            "FIAT_BUY_COST_OVERRIDES": {
+                "2026-05-01 12:00:00": 300.0
+            },
+            "FALLBACK_PRICES": {
+                "ETH": 1690.21,
+                "BTC": 85000.0,
+                "BNB": 600.0,
+                "XRP": 1.5
+            },
             "ACCOUNTS": [
                 {
                     "name": "子帳戶1（選填，無子帳戶可留空陣列 []）",
@@ -108,24 +120,41 @@ def load_secrets(secrets_path=SECRETS_FILE):
         except Exception:
             pass
 
-    if os.path.exists(secrets_path):
+    for cfg_path in (CONFIG_FILE, secrets_path):
+        if not os.path.exists(cfg_path):
+            continue
         try:
-            with open(secrets_path, "r", encoding="utf-8-sig") as f:
+            with open(cfg_path, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
-            if isinstance(data, dict):
-                key_val = str(data.get("BINANCE_API_KEY", "")).strip()
-                sec_val = str(data.get("BINANCE_API_SECRET", "")).strip()
-                if key_val and "貼上你的" not in key_val:
-                    cfg["BINANCE_API_KEY"] = key_val
-                if sec_val and "貼上你的" not in sec_val:
-                    cfg["BINANCE_API_SECRET"] = sec_val
-                if "USE_BINANCE_API" in data:
-                    cfg["USE_BINANCE_API"] = bool(data["USE_BINANCE_API"])
-                raw_accounts = data.get("ACCOUNTS", [])
-                if isinstance(raw_accounts, list):
-                    cfg["ACCOUNTS"] = raw_accounts
+            if not isinstance(data, dict):
+                continue
+            key_val = str(data.get("BINANCE_API_KEY", "")).strip()
+            sec_val = str(data.get("BINANCE_API_SECRET", "")).strip()
+            if key_val and "貼上你的" not in key_val:
+                cfg["BINANCE_API_KEY"] = key_val
+            if sec_val and "貼上你的" not in sec_val:
+                cfg["BINANCE_API_SECRET"] = sec_val
+            if "USE_BINANCE_API" in data:
+                cfg["USE_BINANCE_API"] = bool(data["USE_BINANCE_API"])
+            if "ONLY_ACTIVE_COINS" in data:
+                cfg["ONLY_ACTIVE_COINS"] = bool(data["ONLY_ACTIVE_COINS"])
+            if isinstance(data.get("FIAT_BUY_COST_OVERRIDES"), dict):
+                for k, v in data["FIAT_BUY_COST_OVERRIDES"].items():
+                    try:
+                        cfg["FIAT_BUY_COST_OVERRIDES"][normalize_dt(k)] = float(v)
+                    except (TypeError, ValueError):
+                        pass
+            if isinstance(data.get("FALLBACK_PRICES"), dict):
+                for k, v in data["FALLBACK_PRICES"].items():
+                    try:
+                        cfg["FALLBACK_PRICES"][str(k).upper()] = float(v)
+                    except (TypeError, ValueError):
+                        pass
+            raw_accounts = data.get("ACCOUNTS", [])
+            if isinstance(raw_accounts, list):
+                cfg["ACCOUNTS"] = raw_accounts
         except Exception as exc:
-            print(f"[警告] 讀取 {secrets_path} 失敗：{exc}")
+            print(f"[警告] 讀取 {cfg_path} 失敗：{exc}")
 
     # 整理有效且不重複的帳戶清單（相容舊版單一 Key 與新版 ACCOUNTS 多帳戶）
     resolved_accounts = []
@@ -184,9 +213,25 @@ def parse_number(text):
     return float(m.group(1)) if m else None
 
 
-def normalize_dt(dt_str):
+def detect_header_tz_offset(fieldnames, target_offset=8):
     """
-    正規化各種時間格式為 YYYY-MM-DD HH:MM:SS（相容斜線分隔、無補零月日時、ISO 格式）。
+    自動偵測 CSV 表頭是否為 UTC+0（如英文版的 UTC_Time 或时间(UTC)），
+    若是則回傳 +8 小時補償值，與中文版 UTC+8 報表及本地 API 時間完全對齊。
+    """
+    if not fieldnames:
+        return 0
+    for col in fieldnames:
+        c_low = str(col or "").strip().lower()
+        if any(k in c_low for k in ("time", "时间", "時間", "date", "日期")):
+            if "utc" in c_low and "utc+" not in c_low and "utc-" not in c_low:
+                return target_offset
+    return 0
+
+
+def normalize_dt(dt_str, offset_hours=0):
+    """
+    正規化各種時間格式為 YYYY-MM-DD HH:MM:SS（相容斜線分隔、無補零月日時、ISO 格式），
+    並依表頭時區自動進行 UTC -> UTC+8 轉換。
     """
     if not dt_str:
         return ""
@@ -203,7 +248,10 @@ def normalize_dt(dt_str):
         hh = int(m.group(4)) if m.group(4) is not None else 0
         mm = int(m.group(5)) if m.group(5) is not None else 0
         ss = int(m.group(6)) if m.group(6) is not None else 0
-        return f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
+        dt_obj = datetime(y, mo, d, hh, mm, ss)
+        if offset_hours:
+            dt_obj += timedelta(hours=offset_hours)
+        return dt_obj.strftime("%Y-%m-%d %H:%M:%S")
     if len(s) == 16:  # YYYY-MM-DD HH:MM -> YYYY-MM-DD HH:MM:00
         s += ":00"
     return s
@@ -248,7 +296,6 @@ def get_col_value(row, candidates, fallback_idx=None):
     for key in candidates:
         if key in row and row[key] is not None:
             return str(row[key]).strip()
-    # 去除空白後再比對一次（防止表頭前後多餘空格）
     cleaned_map = {str(k).strip(): v for k, v in row.items() if k is not None}
     for key in candidates:
         if key in cleaned_map and cleaned_map[key] is not None:
@@ -285,7 +332,8 @@ def normalize_dual_order_type(raw_type):
 
 def auto_discover_files(base_dir=IMPORT_FOLDER):
     """
-    自動掃描 import 資料夾（及其子目錄）下的新 CSV / ZIP 檔（支援簡中／繁中／英文），不寫死檔名。
+    自動掃描 import 資料夾（及其子目錄）下的新 CSV / ZIP 檔（支援簡中／繁中／英文），
+    若同名 ZIP 檔案有更新覆蓋，會自動重新解壓縮。
     """
     os.makedirs(base_dir, exist_ok=True)
     extract_root = os.path.join(base_dir, "_auto_extracted")
@@ -297,10 +345,25 @@ def auto_discover_files(base_dir=IMPORT_FOLDER):
         for fn in files:
             if fn.lower().endswith(".zip"):
                 zp = os.path.join(root, fn)
+                zip_mtime = os.path.getmtime(zp)
                 safe_zip_dir = re.sub(r'[\\/:*?"<>|]+', "_", os.path.splitext(fn)[0])
                 target_dir = os.path.join(extract_root, safe_zip_dir)
-                if not os.path.exists(target_dir):
+                meta_file = os.path.join(target_dir, ".zip_meta.json")
+
+                need_extract = True
+                if os.path.exists(target_dir) and os.path.exists(meta_file):
                     try:
+                        with open(meta_file, "r", encoding="utf-8") as mf:
+                            meta = json.load(mf)
+                        if abs(float(meta.get("mtime", -1)) - zip_mtime) < 1e-3:
+                            need_extract = False
+                    except Exception:
+                        need_extract = True
+
+                if need_extract:
+                    try:
+                        if os.path.exists(target_dir):
+                            shutil.rmtree(target_dir, ignore_errors=True)
                         with zipfile.ZipFile(zp, "r") as zf:
                             os.makedirs(target_dir, exist_ok=True)
                             for idx, member in enumerate(zf.infolist()):
@@ -313,6 +376,8 @@ def auto_discover_files(base_dir=IMPORT_FOLDER):
                                 out_path = os.path.join(target_dir, f"{idx:03d}_{safe_name}")
                                 with open(out_path, "wb") as out_f:
                                     out_f.write(zf.read(member))
+                        with open(meta_file, "w", encoding="utf-8") as mf:
+                            json.dump({"mtime": zip_mtime, "source": fn}, mf)
                     except Exception:
                         pass
 
@@ -362,11 +427,12 @@ def auto_discover_files(base_dir=IMPORT_FOLDER):
     return tx_files, dual_files, discount_files
 
 
-def fetch_prices():
+def fetch_prices(fallback_prices=None):
     """
-    先抓 XXXUSDT 報價，若無則改抓 XXXUSDC；若連線失敗或逾時則使用 FALLBACK_PRICES。
+    先抓 XXXUSDT 報價，若無則改抓 XXXUSDC；若連線失敗或逾時則使用 fallback_prices。
     回傳 (prices, price_sources)。
     """
+    fb = fallback_prices if fallback_prices is not None else FALLBACK_PRICES
     prices = {coin: 1.0 for coin in STABLECOINS}
     price_sources = {coin: "穩定幣錨定(1.0)" for coin in STABLECOINS}
     try:
@@ -399,7 +465,7 @@ def fetch_prices():
                     prices[coin] = p_val
                     price_sources[coin] = "USDC"
     except Exception:
-        for coin, p_val in FALLBACK_PRICES.items():
+        for coin, p_val in fb.items():
             coin_upper = str(coin).upper()
             if coin_upper not in prices:
                 prices[coin_upper] = float(p_val)
@@ -741,12 +807,11 @@ def fetch_all_binance_accounts(accounts, known_coins=None):
 
 def load_tx_rows(files):
     """
-    讀取並合併所有交易流水 CSV，具備跨語系（簡中／繁中／英文）自動去重機制：
-    去重鍵值採用 (User_ID, 正規化時間, 正規化帳戶分類, 幣種, 精確變動數量)，
-    不受不同語系的 Operation / Remark / Account 翻譯差異影響。
+    讀取並合併所有交易流水 CSV，具備跨語系（簡中／繁中／英文）與跨時區（UTC 自動轉 UTC+8）去重機制。
     """
     file_records = []
     total_raw_rows = 0
+    utc_converted_files = 0
 
     for f_idx, path in enumerate(files):
         if not path or not os.path.exists(path):
@@ -754,6 +819,9 @@ def load_tx_rows(files):
         grouped_by_sig = defaultdict(list)
         with open(path, mode="r", encoding="utf-8-sig") as f:
             reader = csv.DictReader(f)
+            tz_offset = detect_header_tz_offset(reader.fieldnames)
+            if tz_offset != 0:
+                utc_converted_files += 1
             for r_idx, row in enumerate(reader):
                 time_raw = get_col_value(
                     row,
@@ -773,7 +841,7 @@ def load_tx_rows(files):
                     continue
 
                 total_raw_rows += 1
-                norm_time = normalize_dt(time_raw)
+                norm_time = normalize_dt(time_raw, offset_hours=tz_offset)
                 user_id = get_col_value(row, ("User_ID", "User ID", "用户ID", "用戶ID", "UID"), 0)
                 account = get_col_value(row, ("Account", "账户", "帳戶"), 2)
                 acc_cat = normalize_account_category(account)
@@ -799,7 +867,6 @@ def load_tx_rows(files):
 
     rows = []
     for sig in all_sigs:
-        # 取包含該簽章筆數最多的單一檔案（既能保留同秒多筆真實相同交易，也能剔除跨檔／跨語系重複列）
         best_list = max((g[sig] for g in file_records if sig in g), key=len)
         for dup_i, base in enumerate(best_list):
             item = dict(base)
@@ -807,7 +874,7 @@ def load_tx_rows(files):
             rows.append(item)
 
     rows.sort(key=lambda x: x["order"])
-    return rows, total_raw_rows
+    return rows, total_raw_rows, utc_converted_files
 
 
 def export_csv_reports(export_dir, summary_rows, detail_rows, futures_rows=None):
@@ -873,17 +940,34 @@ def export_csv_reports(export_dir, summary_rows, detail_rows, futures_rows=None)
     return exported
 
 
+def print_onboarding_guide():
+    print("\n" + "=" * 60)
+    print("  歡迎使用幣安損益與持倉成本分析工具（首次執行引導）")
+    print("=" * 60)
+    print(f"目前 ./{IMPORT_FOLDER} 資料夾內尚無任何報表，且尚未啟用幣安 API。")
+    print("請依照以下 3 步驟完成設定：")
+    print(f"  1. 複製 {SECRETS_EXAMPLE_FILE} 並改名為 {SECRETS_FILE}，填入唯讀 API Key 並將 USE_BINANCE_API 設為 true。")
+    print(f"  2. 至幣安網頁【訂單】->【資產記錄】->【匯出交易記錄】，下載 .zip 壓縮檔直接放入 ./{IMPORT_FOLDER}。")
+    print("  3. 再次執行 python main.py 即可自動計算所有持倉均價與損益（詳細步驟請參閱 README.md）。")
+    print("=" * 60)
+
+
 def main():
     secrets_cfg = load_secrets(SECRETS_FILE)
     resolved_accounts = secrets_cfg.get("RESOLVED_ACCOUNTS", [])
+    only_active_coins = secrets_cfg.get("ONLY_ACTIVE_COINS", ONLY_ACTIVE_COINS)
+    fiat_overrides = secrets_cfg.get("FIAT_BUY_COST_OVERRIDES", FIAT_BUY_COST_OVERRIDES)
+    fallback_prices = secrets_cfg.get("FALLBACK_PRICES", FALLBACK_PRICES)
+
     tx_files, dual_files, discount_files = auto_discover_files(IMPORT_FOLDER)
     print(f"[自動掃描 ./{IMPORT_FOLDER}] 交易流水 {len(tx_files)} 檔 | 雙幣投資 {len(dual_files)} 檔 | 折價買幣 {len(discount_files)} 檔")
 
-    prices, price_sources = fetch_prices()
-    tx_rows, raw_tx_count = load_tx_rows(tx_files)
+    prices, price_sources = fetch_prices(fallback_prices=fallback_prices)
+    tx_rows, raw_tx_count, utc_tx_files = load_tx_rows(tx_files)
     if raw_tx_count > 0:
         dup_tx_removed = raw_tx_count - len(tx_rows)
-        print(f"[交易流水跨語系去重] 原始讀取 {raw_tx_count} 筆 -> 去重後 {len(tx_rows)} 筆（剔除 {dup_tx_removed} 筆重複）")
+        tz_note = f"｜已將 {utc_tx_files} 份 UTC 檔自動轉為 UTC+8" if utc_tx_files > 0 else ""
+        print(f"[交易流水跨語系去重] 原始讀取 {raw_tx_count} 筆 -> 去重後 {len(tx_rows)} 筆（剔除 {dup_tx_removed} 筆重複{tz_note}）")
 
     all_coins = set()
     for r in tx_rows:
@@ -915,6 +999,10 @@ def main():
             wallet_snapshot = api_snap
             open_dual_holdings = api_dual or {}
 
+    if not tx_files and not dual_files and not discount_files and not api_connected:
+        print_onboarding_guide()
+        return
+
     liquid_qty = defaultdict(float)
     purchased_qty = defaultdict(float)
     cost_basis_usd = defaultdict(float)
@@ -926,6 +1014,7 @@ def main():
     futures_pnl = defaultdict(float)
     futures_breakdown = defaultdict(lambda: defaultdict(float))
     trade_history = []
+    missing_cost_records = []
 
     def total_qty(coin):
         return liquid_qty[coin] + locked_qty[coin]
@@ -1018,7 +1107,7 @@ def main():
     csv_subscribed_dual = defaultdict(float)
     now_local_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    # 雙幣投資歷史 CSV 解析（支援簡中／繁中／英文表頭、狀態與跨語系去重）
+    # 雙幣投資歷史 CSV 解析（支援簡中／繁中／英文表頭、時區自動對齊與跨語系去重）
     dedup_dual_orders = {}
     raw_dual_parsed = 0
     for path in dual_files:
@@ -1029,13 +1118,14 @@ def main():
         with open(path, mode="r", encoding="utf-8-sig") as f:
             reader = csv.DictReader(f)
             headers = reader.fieldnames or []
+            tz_offset = detect_header_tz_offset(headers)
             for r in reader:
                 raw_row_cnt += 1
                 status = normalize_dual_status(get_col_value(r, ("状态", "狀態", "Status")))
                 order_type = normalize_dual_order_type(get_col_value(r, ("订单类型", "訂單類型", "Order Type", "Type", "Side")))
                 product = normalize_pair(get_col_value(r, ("产品", "產品", "Product", "Pair")))
-                sub_dt = normalize_dt(get_col_value(r, ("订阅日期", "訂閱日期", "訂購日期", "申購日期", "Subscription Date", "Subscribe Date")))
-                settle_dt = normalize_dt(get_col_value(r, ("结算日期", "結算日期", "Settlement Date", "Settle Date")))
+                sub_dt = normalize_dt(get_col_value(r, ("订阅日期", "訂閱日期", "訂購日期", "申購日期", "Subscription Date", "Subscribe Date")), offset_hours=tz_offset)
+                settle_dt = normalize_dt(get_col_value(r, ("结算日期", "結算日期", "Settlement Date", "Settle Date")), offset_hours=tz_offset)
                 target_p = parse_number(get_col_value(r, ("目标价格", "目標價格", "Target Price", "Strike Price"))) or 0.0
                 settle_p = parse_number(get_col_value(r, ("结算价格", "結算價格", "Settlement Price", "Settle Price"))) or 0.0
                 sub_amt, sub_coin = parse_amt_coin(get_col_value(r, ("认购金额", "認購金額", "申購金額", "Subscription Amount", "Invest Amount")))
@@ -1159,6 +1249,7 @@ def main():
     # 折價買幣歷史 CSV 解析（支援簡中／繁中／英文表頭與結構化跨語系去重）
     seen_disc = set()
     raw_disc_settled = 0
+    disc_dates = []
     for path in discount_files:
         if not path or not os.path.exists(path):
             continue
@@ -1167,10 +1258,11 @@ def main():
         with open(path, mode="r", encoding="utf-8-sig") as f:
             reader = csv.DictReader(f)
             headers = reader.fieldnames or []
+            tz_offset = detect_header_tz_offset(headers)
             for r in reader:
                 raw_row_cnt += 1
-                settle_dt = normalize_dt(get_col_value(r, ("结算日期", "結算日期", "Settlement Date", "Settle Date")))
-                sub_dt = normalize_dt(get_col_value(r, ("订阅日期", "訂閱日期", "訂購日期", "申購日期", "Subscription Date", "Subscribe Date")))
+                settle_dt = normalize_dt(get_col_value(r, ("结算日期", "結算日期", "Settlement Date", "Settle Date")), offset_hours=tz_offset)
+                sub_dt = normalize_dt(get_col_value(r, ("订阅日期", "訂閱日期", "訂購日期", "申購日期", "Subscription Date", "Subscribe Date")), offset_hours=tz_offset)
                 pair = normalize_pair(get_col_value(r, ("交易对", "交易對", "Pair", "Trading Pair", "Symbol")))
                 sub_amt, sub_coin = parse_amt_coin(get_col_value(r, ("认购金额", "認購金額", "申購金額", "Subscription Amount", "Invest Amount")))
                 target_p, _ = parse_amt_coin(get_col_value(r, ("目标买入价格", "目標買入價格", "Target Buy Price", "Strike Price")))
@@ -1178,6 +1270,10 @@ def main():
 
                 if sub_coin and sub_amt > 0:
                     parsed_row_cnt += 1
+                    if settle_dt:
+                        disc_dates.append(settle_dt)
+                    elif sub_dt:
+                        disc_dates.append(sub_dt)
 
                 if not settle_raw or settle_raw.lower() == "nan" or settle_raw in ("-", "--"):
                     continue
@@ -1228,6 +1324,32 @@ def main():
 
     if raw_disc_settled > len(seen_disc):
         print(f"[折價買幣跨語系去重] 原始已結算 {raw_disc_settled} 筆 -> 去重後 {len(seen_disc)} 筆（剔除 {raw_disc_settled - len(seen_disc)} 筆重複）")
+
+    # 印出資料涵蓋進度與下次補檔建議起始日（往前重疊 2 天）
+    if tx_rows:
+        min_tx_dt = tx_rows[0]["time"]
+        max_tx_dt = tx_rows[-1]["time"]
+        try:
+            next_start = (datetime.strptime(max_tx_dt[:10], "%Y-%m-%d") - timedelta(days=2)).strftime("%Y-%m-%d")
+        except Exception:
+            next_start = max_tx_dt[:10]
+        print(f"[資料涵蓋進度] 交易流水：{min_tx_dt[:10]} ~ {max_tx_dt[:10]}（下次補檔建議起始日：{next_start}）")
+
+    earn_dates = []
+    for rec in dedup_dual_orders.values():
+        if rec["settle_dt"]:
+            earn_dates.append(rec["settle_dt"])
+        elif rec["sub_dt"]:
+            earn_dates.append(rec["sub_dt"])
+    earn_dates.extend(disc_dates)
+    if earn_dates:
+        min_ed = min(earn_dates)
+        max_ed = max(earn_dates)
+        try:
+            next_ed_start = (datetime.strptime(max_ed[:10], "%Y-%m-%d") - timedelta(days=2)).strftime("%Y-%m-%d")
+        except Exception:
+            next_ed_start = max_ed[:10]
+        print(f"[資料涵蓋進度] 理財歷史：{min_ed[:10]} ~ {max_ed[:10]}（下次補檔建議起始日：{next_ed_start}）")
 
     # 交易流水解析引擎
     non_struct_rows = [
@@ -1327,14 +1449,18 @@ def main():
                         "remark": remark or "Earn / On-Chain Interest & Reward"
                     })
                 elif is_c2c_fiat:
-                    override_usd = float(FIAT_BUY_COST_OVERRIDES.get(t_str, 0.0))
+                    override_usd = float(fiat_overrides.get(t_str, 0.0))
+                    if override_usd <= 0:
+                        missing_cost_records.append((t_str, in_c, in_q, op))
                     events.append({
                         "time": t_str, "kind": "BUY", "src": op, "coin": in_c,
                         "prin_qty": in_q, "int_qty": 0.0, "usd_cost": override_usd,
                         "remark": remark or ("C2C / Fiat Buy (Manual USD Cost)" if override_usd > 0 else "C2C / Fiat Buy (Unrecorded Fiat Cost)")
                     })
                 elif is_deposit:
-                    override_usd = float(FIAT_BUY_COST_OVERRIDES.get(t_str, 0.0))
+                    override_usd = float(fiat_overrides.get(t_str, 0.0))
+                    if override_usd <= 0:
+                        missing_cost_records.append((t_str, in_c, in_q, op))
                     events.append({
                         "time": t_str, "kind": "BUY", "src": op, "coin": in_c,
                         "prin_qty": in_q, "int_qty": 0.0, "usd_cost": override_usd,
@@ -1428,9 +1554,18 @@ def main():
     summary_rows = []
     mode_label = "API 即時全帳戶校準" if api_connected else "純 CSV 歷史推算"
     print(f"\n=== 全幣種損益統計摘要（{mode_label}）===")
+
+    total_non_stable_val_usd = 0.0
+    total_non_stable_cost_usd = 0.0
+    total_non_stable_realized_usd = 0.0
+    total_non_stable_unrealized_usd = 0.0
+    total_stable_usd = 0.0
+    unpriced_held_coins = []
+
     for coin in sorted(all_coins):
         mapped_coin, is_ld = resolve_ld_token(coin, all_coins)
         if coin in STABLECOINS or (is_ld and mapped_coin in STABLECOINS):
+            total_stable_usd += total_qty(coin)
             continue
         q = total_qty(coin)
         r_qty = rewards_qty[coin]
@@ -1439,6 +1574,14 @@ def main():
         p_now = prices.get(coin, 0.0)
         p_src = price_sources.get(coin, "無報價")
         u_pnl = (q * p_now) - c_usd
+
+        if q > 1e-12:
+            if p_now <= 0:
+                unpriced_held_coins.append(coin)
+            total_non_stable_val_usd += q * p_now
+            total_non_stable_cost_usd += c_usd
+            total_non_stable_unrealized_usd += u_pnl
+        total_non_stable_realized_usd += r_pnl
 
         summary_rows.append({
             "Coin": coin,
@@ -1455,7 +1598,7 @@ def main():
             "Unrealized_PnL_USD": round(u_pnl, 6),
         })
 
-        if ONLY_ACTIVE_COINS and (q <= 1e-12 and abs(r_pnl) <= 1e-6 and r_qty <= 1e-12):
+        if only_active_coins and (q <= 1e-12 and abs(r_pnl) <= 1e-6 and r_qty <= 1e-12):
             continue
         print(f"\n【{coin}】")
         print(f"  真實總持倉數量     : {q:.10f} {coin}（可用/活期 {liquid_qty[coin]:.10f} + 雙幣鎖倉 {locked_qty[coin]:.6f}）")
@@ -1466,7 +1609,7 @@ def main():
         print(f"  歷史賣出已實現盈虧 : {r_pnl:+,.2f} USD")
         print(f"  目前持倉未實現盈虧 : {u_pnl:+,.2f} USD")
 
-    # 彙整並印出合約帳戶損益統計（CSV 歷史已實現盈虧/資金費率 + API 即時合約餘額/未實現盈虧）
+    # 彙整並印出合約帳戶損益統計
     futures_coins = sorted(set(futures_pnl.keys()) | set(futures_wallet_api.keys()))
     futures_rows = []
     for f_coin in futures_coins:
@@ -1501,6 +1644,25 @@ def main():
                     f"  目前合約錢包餘額   : {fr['API_Wallet_Balance']:,.6f} {f_coin}"
                     f"（未實現盈虧 {fr['API_Unrealized_PnL']:+,.6f} {f_coin}｜估值約 ${fr['Estimated_Total_Value_USD']:,.2f} USD）"
                 )
+
+    # 全帳戶現貨與理財資產總覽加總
+    print("\n=== 全帳戶現貨與理財資產總覽（USD）===")
+    print(f"  非穩定幣持倉總市值 : ${total_non_stable_val_usd:,.2f} USD")
+    print(f"  非穩定幣投入總成本 : ${total_non_stable_cost_usd:,.2f} USD")
+    print(f"  持倉未實現總盈虧   : {total_non_stable_unrealized_usd:+,.2f} USD")
+    print(f"  歷史已實現總盈虧   : {total_non_stable_realized_usd:+,.2f} USD")
+    if total_stable_usd > 0:
+        print(f"  穩定幣總餘額（含鎖倉）: ${total_stable_usd:,.2f} USD")
+    if unpriced_held_coins:
+        print(f"  [報價提醒] 以下持倉幣種暫無即時報價，市值以 0 計算：{', '.join(unpriced_held_coins)}")
+
+    if missing_cost_records:
+        print(f"\n[待補成本提醒] 偵測到 {len(missing_cost_records)} 筆 C2C 買幣或外部轉入紀錄尚未填寫美金成本（目前以 $0 計算）：")
+        for m_dt, m_coin, m_qty, m_op in missing_cost_records[:10]:
+            print(f'  "{m_dt}": 0.0,  # {m_op} | +{m_qty:.8f} {m_coin}')
+        if len(missing_cost_records) > 10:
+            print(f"  ... 其餘 {len(missing_cost_records) - 10} 筆可於 {EXPORT_FOLDER}/全幣種逐筆交易明細.csv 中篩選 Unrecorded / External Deposit 查看")
+        print(f"  -> 若需計入成本，可將上述時間複製貼入 {SECRETS_FILE} 的 FIAT_BUY_COST_OVERRIDES 欄位中。")
 
     exported_paths = export_csv_reports(EXPORT_FOLDER, summary_rows, trade_history, futures_rows=futures_rows)
     print(f"\n[匯出完成] 已輸出至 ./{EXPORT_FOLDER} ：")
