@@ -425,7 +425,10 @@ def auto_discover_files(base_dir=IMPORT_FOLDER):
                 and any(k in low_header for k in ("敲出价格", "敲出價格", "門檻價", "门槛价", "knock-out price", "knockout price"))
             )
 
-            is_tx_name = any(k in low_name for k in ("交易流水", "资金流水", "資金流水", "交易记录", "交易記錄", "transaction", "ledger"))
+            is_tx_name = any(
+                k in low_name
+                for k in ("交易流水", "资金流水", "資金流水", "流水明细", "流水明細", "交易记录", "交易記錄", "transaction", "ledger", "statement")
+            )
             is_tx_header = (
                 any(k in low_header for k in ("utc_time", "时间", "時間", "time"))
                 and any(k in low_header for k in ("change", "变更", "變更", "变化", "變化", "变动", "變動"))
@@ -1101,7 +1104,7 @@ def print_onboarding_guide():
     print(f"目前 ./{IMPORT_FOLDER} 資料夾內尚無任何報表，且尚未啟用幣安 API。")
     print("請依照以下 3 步驟完成設定：")
     print(f"  1. 複製 {SECRETS_EXAMPLE_FILE} 並改名為 {SECRETS_FILE}，填入唯讀 API Key 並將 USE_BINANCE_API 設為 true。")
-    print(f"  2. 至幣安網頁【訂單】->【資產記錄】->【匯出交易記錄】，下載 .zip 壓縮檔直接放入 ./{IMPORT_FOLDER}。")
+    print(f"  2. 至幣安網頁【訂單】->【資產記錄】->【總覽】右上角下載圖示（簡中為【导出流水明细】），下載 .zip 壓縮檔直接放入 ./{IMPORT_FOLDER}。")
     print("  3. 再次執行 python main.py 即可自動計算所有持倉均價與損益（詳細步驟請參閱 README.md）。")
     print("=" * 60)
 
@@ -1912,7 +1915,12 @@ def main():
         show_acc_prefix = len(resolved_accounts) > 1
         for o in open_dual_orders:
             acc_tag = f"[{o.get('account', '主帳戶')}] " if show_acc_prefix else ""
-            print(f"  {acc_tag}{o['sub_dt']} -> {o['settle_dt']} | {o['product']} {o['order_type']} | {o['sub_amt']} {o['sub_coin']} @ {o['target_p']}")
+            sub_label = o["sub_dt"] if o.get("sub_dt") else "未提供"
+            settle_label = o["settle_dt"] if o.get("settle_dt") else "未提供"
+            print(
+                f"  {acc_tag}申購 {sub_label} ｜ 結算 {settle_label} | "
+                f"{o['product']} {o['order_type']} | {o['sub_amt']} {o['sub_coin']} @ {o['target_p']}"
+            )
 
     api_discount_orders.sort(key=lambda x: (x["settle_dt"], x["sub_dt"]))
     if api_discount_orders:
@@ -1920,9 +1928,11 @@ def main():
         show_acc_prefix = len(resolved_accounts) > 1
         for o in api_discount_orders:
             acc_tag = f"[{o.get('account', '主帳戶')}] " if show_acc_prefix else ""
+            sub_label = o["sub_dt"] if o.get("sub_dt") else "未提供"
+            settle_label = o["settle_dt"] if o.get("settle_dt") else "未提供"
             print(
-                f"  {acc_tag}{o['sub_dt']} -> {o['settle_dt']} | {o['pair']} | "
-                f"{o['sub_amt']} {o['sub_coin']} @ 目標買入 {o['strike_p']} / 敲出 {o['knockout_p']}"
+                f"  {acc_tag}申購 {sub_label} ｜ 結算 {settle_label} | "
+                f"{o['pair']} | {o['sub_amt']} {o['sub_coin']} @ 目標買入 {o['strike_p']} / 敲出 {o['knockout_p']}"
             )
 
 
