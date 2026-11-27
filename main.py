@@ -661,6 +661,7 @@ def fetch_single_account_snapshot(account_name, api_key, api_secret, known_coins
         dci_err_msg = str(exc)
 
     # 5.5 進行中折價買幣（Discount Buy / Accumulator）
+    acc_api_ok = False
     try:
         page = 1
         while True:
@@ -706,6 +707,7 @@ def fetch_single_account_snapshot(account_name, api_key, api_secret, known_coins
             if len(alist) < 100:
                 break
             page += 1
+        acc_api_ok = True
     except Exception:
         pass
 
@@ -750,6 +752,7 @@ def fetch_single_account_snapshot(account_name, api_key, api_secret, known_coins
         "api_dual_orders": api_dual_orders,
         "api_discount_orders": api_discount_orders,
         "dci_api_ok": dci_api_ok,
+        "acc_api_ok": acc_api_ok,
         "dci_err_msg": dci_err_msg,
         "flex_count": flex_count,
         "locked_count": locked_count,
@@ -764,7 +767,7 @@ def fetch_all_binance_accounts(accounts, known_coins=None):
     """
     if not accounts:
         print("[提示] 未設定有效的 BINANCE_API_KEY / BINANCE_API_SECRET，已改用純 CSV 計算。")
-        return None, None, [], [], False, {}, False
+        return None, None, [], [], False, False, {}, False
 
     agg_snap = defaultdict(float)
     agg_open_dual = defaultdict(float)
@@ -774,6 +777,7 @@ def fetch_all_binance_accounts(accounts, known_coins=None):
 
     success_accounts = 0
     any_dci_ok = False
+    any_acc_ok = False
     any_futures_ok = False
     total_flex = 0
     total_locked = 0
@@ -789,6 +793,8 @@ def fetch_all_binance_accounts(accounts, known_coins=None):
                 any_dci_ok = True
             elif res["dci_err_msg"]:
                 print(f"[API 雙幣查詢提示 - {name}] 無法讀取雙幣持倉（{res['dci_err_msg']}）")
+            if res.get("acc_api_ok"):
+                any_acc_ok = True
             if res["futures_api_ok"]:
                 any_futures_ok = True
 
@@ -806,7 +812,7 @@ def fetch_all_binance_accounts(accounts, known_coins=None):
 
     if success_accounts == 0:
         print("[提示] 所有幣安 API 帳戶讀取皆未成功，已自動改用純 CSV 計算。")
-        return None, None, [], [], False, {}, False
+        return None, None, [], [], False, False, {}, False
 
     acc_label = f"{success_accounts} 個帳戶" if len(accounts) > 1 else "主帳戶"
     print(
@@ -819,6 +825,7 @@ def fetch_all_binance_accounts(accounts, known_coins=None):
         agg_dual_orders,
         agg_discount_orders,
         any_dci_ok,
+        any_acc_ok,
         dict(agg_futures_wallet),
         any_futures_ok,
     )
@@ -939,6 +946,91 @@ def pair_binance_convert_rows(convert_rows, max_gap_seconds=3):
     return paired_groups
 
 
+def build_earn_progress_line(
+    label,
+    completed_dates,
+    csv_orders,
+    api_orders,
+    api_ok,
+    now_local_str,
+):
+    """
+    獨立計算單一理財商品（雙幣投資 / 折價買幣）的歷史涵蓋進度與下次補檔建議起始日。
+    區分「進行中（尚未到期）」與「已到期但 CSV 仍為 Subscribed（待補結算）」訂單。
+    """
+    today_str = now_local_str[:10]
+    active_sigs = set()
+    active_sub_dates = []
+    active_settle_dates = []
+    stale_unsettled_sub_dates = []
+
+    if api_ok:
+        for o in api_orders:
+            sub_dt = o.get("sub_dt") or ""
+            settle_dt = o.get("settle_dt") or ""
+            sig = (sub_dt[:16], settle_dt[:16], round(float(o.get("sub_amt") or 0.0), 6), str(o.get("sub_coin") or "").upper())
+            if sig in active_sigs:
+                continue
+            active_sigs.add(sig)
+            if sub_dt:
+                active_sub_dates.append(sub_dt)
+            if settle_dt:
+                active_settle_dates.append(settle_dt)
+
+    for rec in csv_orders:
+        sub_dt = rec.get("sub_dt") or ""
+        settle_dt = rec.get("settle_dt") or ""
+        if rec.get("is_settled", False):
+            continue
+        if settle_dt and settle_dt > now_local_str:
+            if not api_ok:
+                sig = (sub_dt[:16], settle_dt[:16], round(float(rec.get("sub_amt") or 0.0), 6), str(rec.get("sub_coin") or "").upper())
+                if sig not in active_sigs:
+                    active_sigs.add(sig)
+                    if sub_dt:
+                        active_sub_dates.append(sub_dt)
+                    active_settle_dates.append(settle_dt)
+        else:
+            if sub_dt:
+                stale_unsettled_sub_dates.append(sub_dt)
+
+    if not completed_dates and not active_sigs and not stale_unsettled_sub_dates:
+        return None
+
+    notes = []
+    if stale_unsettled_sub_dates:
+        notes.append(f"有 {len(stale_unsettled_sub_dates)} 筆已到期單待補結算，最早申購：{min(stale_unsettled_sub_dates)[:10]}")
+    if active_sigs:
+        part = f"進行中 {len(active_sigs)} 筆"
+        if active_sub_dates:
+            part += f"，最早申購：{min(active_sub_dates)[:10]}"
+        if active_settle_dates:
+            part += f"、最近到期：{min(active_settle_dates)[:10]}"
+        notes.append(part)
+
+    note_str = ("｜" + "；".join(notes)) if notes else ""
+
+    if completed_dates:
+        min_ed = min(completed_dates)[:10]
+        max_ed = min(max(completed_dates)[:10], today_str)
+        try:
+            base_next_start = (datetime.strptime(max_ed, "%Y-%m-%d") - timedelta(days=2)).strftime("%Y-%m-%d")
+        except Exception:
+            base_next_start = max_ed
+
+        candidates = [base_next_start, today_str]
+        if active_sub_dates:
+            candidates.append(min(active_sub_dates)[:10])
+        if stale_unsettled_sub_dates:
+            candidates.append(min(stale_unsettled_sub_dates)[:10])
+        next_ed_start = min(candidates)
+        return f"[資料涵蓋進度] {label}：{min_ed} ~ {max_ed}（下次補檔建議起始日：{next_ed_start}{note_str}）"
+    else:
+        all_sub = active_sub_dates + stale_unsettled_sub_dates
+        earliest_sub = min(all_sub)[:10] if all_sub else today_str
+        return f"[資料涵蓋進度] {label}：尚無歷史 CSV（建議補檔起始日：{earliest_sub}{note_str}）"
+
+
 def export_csv_reports(export_dir, summary_rows, detail_rows, futures_rows=None):
     """
     將全幣種損益統計摘要、逐筆交易明細與合約帳戶損益統計匯出至 export 資料夾。
@@ -1043,6 +1135,7 @@ def main():
     futures_wallet_api = {}
     api_connected = False
     dci_api_ok = False
+    acc_api_ok = False
     futures_api_ok = False
 
     if secrets_cfg["USE_BINANCE_API"]:
@@ -1053,6 +1146,7 @@ def main():
             api_dual_orders,
             api_discount_orders,
             dci_api_ok,
+            acc_api_ok,
             futures_wallet_api,
             futures_api_ok,
         ) = fetch_all_binance_accounts(resolved_accounts, known_coins=known_coins)
@@ -1230,6 +1324,8 @@ def main():
     if raw_dual_parsed > len(dedup_dual_orders):
         print(f"[雙幣投資跨語系去重] 原始讀取 {raw_dual_parsed} 筆 -> 去重後 {len(dedup_dual_orders)} 筆（剔除 {raw_dual_parsed - len(dedup_dual_orders)} 筆重複）")
 
+    dual_completed_dates = []
+    dual_csv_progress_items = []
     for rec in dedup_dual_orders.values():
         status = rec["status"]
         order_type = rec["order_type"]
@@ -1247,6 +1343,19 @@ def main():
             all_coins.add(sub_coin)
         if settle_coin:
             all_coins.add(settle_coin)
+
+        if sub_dt and sub_dt <= now_local_str:
+            dual_completed_dates.append(sub_dt)
+        if status == "Settled" and settle_dt and settle_dt <= now_local_str:
+            dual_completed_dates.append(settle_dt)
+
+        dual_csv_progress_items.append({
+            "sub_dt": sub_dt,
+            "settle_dt": settle_dt,
+            "sub_amt": sub_amt,
+            "sub_coin": sub_coin,
+            "is_settled": (status == "Settled"),
+        })
 
         if status == "Subscribed":
             if settle_dt and settle_dt <= now_local_str:
@@ -1317,30 +1426,11 @@ def main():
                 for c, d_amt in csv_subscribed_dual.items():
                     wallet_snapshot[c] = wallet_snapshot.get(c, 0.0) + d_amt
 
-    # 追蹤理財歷史的已發生日期與未結算訂單申購日（避免未來結算日誤導下次補檔起始日）
-    disc_completed_dates = []
-    unsettled_order_sigs = set()
-    unsettled_sub_dates = []
-    unsettled_settle_dates = []
-
-    def register_unsettled_earn(sub_dt_val, settle_dt_val, sub_amt_val, sub_coin_val):
-        sig = (
-            (sub_dt_val or "")[:16],
-            (settle_dt_val or "")[:16],
-            round(float(sub_amt_val or 0.0), 6),
-            str(sub_coin_val or "").upper(),
-        )
-        if sig in unsettled_order_sigs:
-            return
-        unsettled_order_sigs.add(sig)
-        if sub_dt_val:
-            unsettled_sub_dates.append(sub_dt_val)
-        if settle_dt_val and settle_dt_val > now_local_str:
-            unsettled_settle_dates.append(settle_dt_val)
-
     # 折價買幣歷史 CSV 解析（支援簡中／繁中／英文表頭與結構化跨語系去重）
     seen_disc = set()
     raw_disc_settled = 0
+    disc_completed_dates = []
+    disc_csv_progress_items = []
     for path in discount_files:
         if not path or not os.path.exists(path):
             continue
@@ -1364,10 +1454,15 @@ def main():
                     parsed_row_cnt += 1
                     if sub_dt and sub_dt <= now_local_str:
                         disc_completed_dates.append(sub_dt)
-                    if is_disc_unsettled or (settle_dt and settle_dt > now_local_str):
-                        register_unsettled_earn(sub_dt, settle_dt, sub_amt, sub_coin)
-                    elif settle_dt and settle_dt <= now_local_str:
+                    if not is_disc_unsettled and settle_dt and settle_dt <= now_local_str:
                         disc_completed_dates.append(settle_dt)
+                    disc_csv_progress_items.append({
+                        "sub_dt": sub_dt,
+                        "settle_dt": settle_dt,
+                        "sub_amt": sub_amt,
+                        "sub_coin": sub_coin,
+                        "is_settled": (not is_disc_unsettled),
+                    })
 
                 if is_disc_unsettled:
                     continue
@@ -1419,7 +1514,7 @@ def main():
     if raw_disc_settled > len(seen_disc):
         print(f"[折價買幣跨語系去重] 原始已結算 {raw_disc_settled} 筆 -> 去重後 {len(seen_disc)} 筆（剔除 {raw_disc_settled - len(seen_disc)} 筆重複）")
 
-    # 印出資料涵蓋進度與下次補檔建議起始日（排除未到期訂單的未來結算日，並兼顧未結算單的申購日）
+    # 印出資料涵蓋進度與下次補檔建議起始日（交易流水、雙幣投資、折價買幣各自獨立顯示）
     today_str = now_local_str[:10]
     if tx_rows:
         min_tx_dt = tx_rows[0]["time"][:10]
@@ -1433,49 +1528,27 @@ def main():
             next_start = max_tx_dt
         print(f"[資料涵蓋進度] 交易流水：{min_tx_dt} ~ {max_tx_dt}（下次補檔建議起始日：{next_start}）")
 
-    earn_completed_dates = list(disc_completed_dates)
-    for rec in dedup_dual_orders.values():
-        if rec["sub_dt"] and rec["sub_dt"] <= now_local_str:
-            earn_completed_dates.append(rec["sub_dt"])
-        is_unsettled = (rec["status"] != "Settled") or (rec["settle_dt"] and rec["settle_dt"] > now_local_str)
-        if is_unsettled:
-            register_unsettled_earn(rec["sub_dt"], rec["settle_dt"], rec["sub_amt"], rec["sub_coin"])
-        else:
-            if rec["settle_dt"] and rec["settle_dt"] <= now_local_str:
-                earn_completed_dates.append(rec["settle_dt"])
+    dual_progress = build_earn_progress_line(
+        "雙幣投資",
+        dual_completed_dates,
+        dual_csv_progress_items,
+        api_dual_orders,
+        dci_api_ok,
+        now_local_str,
+    )
+    if dual_progress:
+        print(dual_progress)
 
-    for o in api_dual_orders:
-        register_unsettled_earn(o.get("sub_dt"), o.get("settle_dt"), o.get("sub_amt"), o.get("sub_coin"))
-    for o in api_discount_orders:
-        register_unsettled_earn(o.get("sub_dt"), o.get("settle_dt"), o.get("sub_amt"), o.get("sub_coin"))
-
-    if earn_completed_dates:
-        min_ed = min(earn_completed_dates)[:10]
-        max_ed = min(max(earn_completed_dates)[:10], today_str)
-        try:
-            base_next_start = (datetime.strptime(max_ed, "%Y-%m-%d") - timedelta(days=2)).strftime("%Y-%m-%d")
-        except Exception:
-            base_next_start = max_ed
-
-        if unsettled_sub_dates:
-            earliest_unsettled_sub = min(unsettled_sub_dates)[:10]
-            next_ed_start = min(base_next_start, earliest_unsettled_sub, today_str)
-        else:
-            next_ed_start = min(base_next_start, today_str)
-
-        if unsettled_settle_dates:
-            nearest_settle = min(unsettled_settle_dates)[:10]
-            unsettled_note = f"｜另有 {len(unsettled_settle_dates)} 筆未到期單，最近到期：{nearest_settle}"
-        else:
-            unsettled_note = ""
-        print(f"[資料涵蓋進度] 理財歷史：{min_ed} ~ {max_ed}（下次補檔建議起始日：{next_ed_start}{unsettled_note}）")
-    elif unsettled_sub_dates:
-        earliest_unsettled_sub = min(unsettled_sub_dates)[:10]
-        nearest_settle = min(unsettled_settle_dates)[:10] if unsettled_settle_dates else "未知"
-        print(
-            f"[資料涵蓋進度] 理財歷史：尚無歷史 CSV（目前 API 有 {len(unsettled_order_sigs)} 筆未到期單，"
-            f"最近到期：{nearest_settle}，到期後建議自 {earliest_unsettled_sub} 起補檔）"
-        )
+    disc_progress = build_earn_progress_line(
+        "折價買幣",
+        disc_completed_dates,
+        disc_csv_progress_items,
+        api_discount_orders,
+        acc_api_ok,
+        now_local_str,
+    )
+    if disc_progress:
+        print(disc_progress)
 
     # 交易流水解析引擎
     non_struct_rows = [
