@@ -1768,10 +1768,8 @@ def main():
 
     if missing_cost_records:
         print(f"\n[待補成本提醒] 偵測到 {len(missing_cost_records)} 筆 C2C 買幣或外部轉入紀錄尚未填寫美金成本（目前以 $0 計算）：")
-        for m_dt, m_coin, m_qty, m_op in missing_cost_records[:10]:
+        for m_dt, m_coin, m_qty, m_op in missing_cost_records:
             print(f'  "{m_dt}": 0.0,  # {m_op} | +{m_qty:.8f} {m_coin}')
-        if len(missing_cost_records) > 10:
-            print(f"  ... 其餘 {len(missing_cost_records) - 10} 筆可於 {EXPORT_FOLDER}/全幣種逐筆交易明細.csv 中篩選 Unrecorded / External Deposit 查看")
         print(f"  -> 若需計入成本，可將上述時間複製貼入 {SECRETS_FILE} 的 FIAT_BUY_COST_OVERRIDES 欄位中。")
 
     exported_paths = export_csv_reports(EXPORT_FOLDER, summary_rows, trade_history, futures_rows=futures_rows)
