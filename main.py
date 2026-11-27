@@ -221,6 +221,72 @@ def parse_number(text):
     return float(m.group(1)) if m else None
 
 
+def parse_apr_pct(raw_val, from_api=False):
+    """
+    將年化收益率 APR 統一轉換為百分比數值（例如 24.56 代表 24.56%）。
+    幣安 DCI API 回傳為小數比例（如 '0.2456'），CSV 通常帶有 '%' 符號（如 '24.56%'）。
+    """
+    if raw_val is None:
+        return None
+    s = str(raw_val).strip().replace(",", "")
+    if not s or s.lower() == "nan":
+        return None
+    has_pct = "%" in s
+    s_num = s.replace("%", "").strip()
+    try:
+        val = float(s_num)
+    except ValueError:
+        return None
+    if has_pct:
+        return val
+    return val * 100.0
+
+
+def format_coin_amt(amt, coin):
+    if coin in STABLECOINS:
+        return f"{amt:.4f} {coin}"
+    return f"{amt:.6f} {coin}"
+
+
+def calc_dual_estimated_payouts(order):
+    """
+    依幣安雙幣投資計息公式（本金 * (1 + APR * 天期 / 365)）估算到期雙情境結算金額：
+    - 若未達標：原幣退回（本金 + 利息）
+    - 若達標成交：以目標價格轉換為目標幣種（Buy Low 為除以目標價，Sell High 為乘以目標價）
+    """
+    sub_amt = float(order.get("sub_amt") or 0.0)
+    sub_coin = str(order.get("sub_coin") or "").upper()
+    target_p = float(order.get("target_p") or 0.0)
+    dur = int(order.get("duration") or 0)
+    apr_pct = order.get("apr_pct")
+    order_type = order.get("order_type", "")
+    product = str(order.get("product") or "")
+    exe_coin = str(order.get("exe_coin") or "").upper()
+
+    if not exe_coin and "/" in product:
+        parts = product.split("/")
+        if len(parts) == 2:
+            base_c, quote_c = parts[0].upper(), parts[1].upper()
+            exe_coin = base_c if order_type == "Buy Low" else quote_c
+
+    if sub_amt <= 0 or not sub_coin or dur <= 0 or apr_pct is None:
+        return None, None
+
+    total_sub_return = sub_amt * (1.0 + (float(apr_pct) / 100.0) * (dur / 365.0))
+    unexercised_str = format_coin_amt(total_sub_return, sub_coin)
+
+    if target_p <= 0 or not exe_coin:
+        return None, unexercised_str
+
+    if order_type == "Buy Low":
+        exercised_amt = total_sub_return / target_p
+    else:
+        exercised_amt = total_sub_return * target_p
+
+    exercised_str = format_coin_amt(exercised_amt, exe_coin)
+    return exercised_str, unexercised_str
+
+
 def detect_header_tz_offset(fieldnames, target_offset=8):
     """
     自動偵測 CSV 表頭是否為 UTC+0（如英文版的 UTC_Time 或时间(UTC)），
@@ -267,9 +333,22 @@ def normalize_dt(dt_str, offset_hours=0):
 
 def parse_dt_safe(dt_str):
     try:
-        return datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S")
+        return datetime.strptime(str(dt_str)[:19], "%Y-%m-%d %H:%M:%S")
     except Exception:
         return None
+
+
+def calc_duration_days(sub_dt, settle_dt):
+    """
+    當具備精確申購時間與結算時間時，計算天期天數（四捨五入至整數天，至少 1 天）。
+    """
+    if not sub_dt or not settle_dt or "推算" in str(sub_dt):
+        return 0
+    dt1 = parse_dt_safe(sub_dt)
+    dt2 = parse_dt_safe(settle_dt)
+    if dt1 is None or dt2 is None or dt2 <= dt1:
+        return 0
+    return max(1, int(round((dt2 - dt1).total_seconds() / 86400.0)))
 
 
 def normalize_pair(pair_str):
@@ -633,8 +712,11 @@ def fetch_single_account_snapshot(account_name, api_key, api_secret, known_coins
                 amt = float(pos.get("subscriptionAmount", 0.0))
                 strike_p = float(pos.get("strikePrice", 0.0))
                 opt_type = str(pos.get("optionType", "")).upper()
-                sub_dt = ts_ms_to_local_str(pos.get("createTimestamp"))
+                raw_sub_ts = pos.get("createTimestamp") or pos.get("subscribeTime") or pos.get("purchaseTime")
+                sub_dt = ts_ms_to_local_str(raw_sub_ts)
                 settle_dt = ts_ms_to_local_str(pos.get("settleDate"))
+                dur_days = int(parse_number(pos.get("duration")) or 0)
+                apr_pct = parse_apr_pct(pos.get("apr"), from_api=True)
 
                 if opt_type == "PUT" or (not opt_type and inv_coin in STABLECOINS):
                     order_type = "Buy Low"
@@ -652,8 +734,11 @@ def fetch_single_account_snapshot(account_name, api_key, api_secret, known_coins
                         "order_type": order_type,
                         "sub_dt": sub_dt,
                         "settle_dt": settle_dt,
+                        "duration": dur_days,
+                        "apr_pct": apr_pct,
                         "sub_amt": amt,
                         "sub_coin": inv_coin,
+                        "exe_coin": exe_coin,
                         "target_p": strike_p,
                     })
             if len(plist) < 100:
@@ -690,8 +775,10 @@ def fetch_single_account_snapshot(account_name, api_key, api_secret, known_coins
                 )
                 strike_p = float(pos.get("strikePrice") or 0.0)
                 ko_p = float(pos.get("knockoutPrice") or pos.get("knockOutPrice") or 0.0)
-                sub_dt = ts_ms_to_local_str(pos.get("createTimestamp"))
+                raw_sub_ts = pos.get("createTimestamp") or pos.get("subscribeTime") or pos.get("purchaseTime")
+                sub_dt = ts_ms_to_local_str(raw_sub_ts)
                 settle_dt = ts_ms_to_local_str(pos.get("settleDate"))
+                dur_days = int(parse_number(pos.get("duration")) or 0)
                 pair = f"{target_coin}/{inv_coin}" if target_coin and inv_coin else (target_coin or inv_coin)
 
                 if inv_coin and amt > 0:
@@ -702,6 +789,7 @@ def fetch_single_account_snapshot(account_name, api_key, api_secret, known_coins
                         "pair": pair,
                         "sub_dt": sub_dt,
                         "settle_dt": settle_dt,
+                        "duration": dur_days,
                         "sub_amt": amt,
                         "sub_coin": inv_coin,
                         "strike_p": strike_p,
@@ -832,6 +920,110 @@ def fetch_all_binance_accounts(accounts, known_coins=None):
         dict(agg_futures_wallet),
         any_futures_ok,
     )
+
+
+def resolve_open_order_sub_dates(api_dual_orders, api_discount_orders, dedup_dual_orders, disc_csv_progress_items, tx_rows):
+    """
+    幣安 /sapi/v1/dci/product/positions 端點不回傳 createTimestamp，
+    因此依序透過 (1) 已匯入理財 CSV、(2) 交易流水申購扣款紀錄、(3) settleDate - duration 天期推算
+    自動補回進行中訂單的申購日期，並同步補全缺少的天期或 APR 欄位。
+    """
+    used_dual_tx = set()
+    for o in api_dual_orders:
+        # 1. 先比對已匯入的雙幣投資 CSV
+        for rec in dedup_dual_orders.values():
+            if (
+                rec["product"] == o["product"]
+                and rec["order_type"] == o["order_type"]
+                and rec["settle_dt"] == o["settle_dt"]
+                and rec["sub_coin"] == o["sub_coin"]
+                and abs(rec["sub_amt"] - o["sub_amt"]) <= 1e-8
+            ):
+                if not o.get("sub_dt") and rec.get("sub_dt"):
+                    o["sub_dt"] = rec["sub_dt"]
+                if o.get("apr_pct") is None and rec.get("apr_pct") is not None:
+                    o["apr_pct"] = rec["apr_pct"]
+                if (not o.get("duration") or o["duration"] <= 0) and rec.get("duration", 0) > 0:
+                    o["duration"] = rec["duration"]
+                break
+
+        # 2. 若仍無申購日，回溯交易流水扣款紀錄
+        if not o.get("sub_dt"):
+            best_idx = None
+            for idx, r in enumerate(tx_rows):
+                if idx in used_dual_tx:
+                    continue
+                op_low = r["op"].lower()
+                is_dual_sub = (
+                    ("dual" in op_low or "双币" in op_low or "雙幣" in op_low)
+                    and ("sub" in op_low or "申购" in op_low or "申購" in op_low or "认购" in op_low or "認購" in op_low)
+                )
+                if not is_dual_sub:
+                    continue
+                if r["coin"] == o["sub_coin"] and r["change"] < 0 and abs(abs(r["change"]) - o["sub_amt"]) <= 1e-8:
+                    if not o["settle_dt"] or r["time"] <= o["settle_dt"]:
+                        best_idx = idx
+                        break
+            if best_idx is not None:
+                used_dual_tx.add(best_idx)
+                o["sub_dt"] = tx_rows[best_idx]["time"]
+
+        # 若天期未提供但已有精確申購日與結算日，補算天期
+        if (not o.get("duration") or o["duration"] <= 0) and o.get("sub_dt") and o.get("settle_dt"):
+            o["duration"] = calc_duration_days(o["sub_dt"], o["settle_dt"])
+
+        # 3. 若仍無申購日，依天期反推
+        if not o.get("sub_dt"):
+            dur = o.get("duration") or 0
+            if o.get("settle_dt") and dur > 0:
+                sdt = parse_dt_safe(o["settle_dt"])
+                if sdt is not None:
+                    est_sub = (sdt - timedelta(days=int(dur))).strftime("%Y-%m-%d")
+                    o["sub_dt"] = f"{est_sub} (依天期推算)"
+
+    used_disc_tx = set()
+    for o in api_discount_orders:
+        for rec in disc_csv_progress_items:
+            if (
+                rec.get("sub_dt")
+                and rec["settle_dt"] == o["settle_dt"]
+                and rec["sub_coin"] == o["sub_coin"]
+                and abs(rec["sub_amt"] - o["sub_amt"]) <= 1e-8
+            ):
+                if not o.get("sub_dt"):
+                    o["sub_dt"] = rec["sub_dt"]
+                break
+
+        if not o.get("sub_dt"):
+            best_idx = None
+            for idx, r in enumerate(tx_rows):
+                if idx in used_disc_tx:
+                    continue
+                op_low = r["op"].lower()
+                is_disc_sub = (
+                    ("discount" in op_low or "accumulator" in op_low or "折价" in op_low or "折價" in op_low)
+                    and ("sub" in op_low or "申购" in op_low or "申購" in op_low or "认购" in op_low or "認購" in op_low)
+                )
+                if not is_disc_sub:
+                    continue
+                if r["coin"] == o["sub_coin"] and r["change"] < 0 and abs(abs(r["change"]) - o["sub_amt"]) <= 1e-8:
+                    if not o["settle_dt"] or r["time"] <= o["settle_dt"]:
+                        best_idx = idx
+                        break
+            if best_idx is not None:
+                used_disc_tx.add(best_idx)
+                o["sub_dt"] = tx_rows[best_idx]["time"]
+
+        if (not o.get("duration") or o["duration"] <= 0) and o.get("sub_dt") and o.get("settle_dt"):
+            o["duration"] = calc_duration_days(o["sub_dt"], o["settle_dt"])
+
+        if not o.get("sub_dt"):
+            dur = o.get("duration") or 0
+            if o.get("settle_dt") and dur > 0:
+                sdt = parse_dt_safe(o["settle_dt"])
+                if sdt is not None:
+                    est_sub = (sdt - timedelta(days=int(dur))).strftime("%Y-%m-%d")
+                    o["sub_dt"] = f"{est_sub} (依天期推算)"
 
 
 def load_tx_rows(files):
@@ -971,14 +1163,14 @@ def build_earn_progress_line(
         for o in api_orders:
             sub_dt = o.get("sub_dt") or ""
             settle_dt = o.get("settle_dt") or ""
-            sig = (sub_dt[:16], settle_dt[:16], round(float(o.get("sub_amt") or 0.0), 6), str(o.get("sub_coin") or "").upper())
+            sig = (sub_dt[:10], settle_dt[:16], round(float(o.get("sub_amt") or 0.0), 6), str(o.get("sub_coin") or "").upper())
             if sig in active_sigs:
                 continue
             active_sigs.add(sig)
             if sub_dt:
-                active_sub_dates.append(sub_dt)
+                active_sub_dates.append(sub_dt[:10])
             if settle_dt:
-                active_settle_dates.append(settle_dt)
+                active_settle_dates.append(settle_dt[:10])
 
     for rec in csv_orders:
         sub_dt = rec.get("sub_dt") or ""
@@ -987,28 +1179,28 @@ def build_earn_progress_line(
             continue
         if settle_dt and settle_dt > now_local_str:
             if not api_ok:
-                sig = (sub_dt[:16], settle_dt[:16], round(float(rec.get("sub_amt") or 0.0), 6), str(rec.get("sub_coin") or "").upper())
+                sig = (sub_dt[:10], settle_dt[:16], round(float(rec.get("sub_amt") or 0.0), 6), str(rec.get("sub_coin") or "").upper())
                 if sig not in active_sigs:
                     active_sigs.add(sig)
                     if sub_dt:
-                        active_sub_dates.append(sub_dt)
-                    active_settle_dates.append(settle_dt)
+                        active_sub_dates.append(sub_dt[:10])
+                    active_settle_dates.append(settle_dt[:10])
         else:
             if sub_dt:
-                stale_unsettled_sub_dates.append(sub_dt)
+                stale_unsettled_sub_dates.append(sub_dt[:10])
 
     if not completed_dates and not active_sigs and not stale_unsettled_sub_dates:
         return None
 
     notes = []
     if stale_unsettled_sub_dates:
-        notes.append(f"有 {len(stale_unsettled_sub_dates)} 筆已到期單待補結算，最早申購：{min(stale_unsettled_sub_dates)[:10]}")
+        notes.append(f"有 {len(stale_unsettled_sub_dates)} 筆已到期單待補結算，最早申購：{min(stale_unsettled_sub_dates)}")
     if active_sigs:
         part = f"進行中 {len(active_sigs)} 筆"
         if active_sub_dates:
-            part += f"，最早申購：{min(active_sub_dates)[:10]}"
+            part += f"，最早申購：{min(active_sub_dates)}"
         if active_settle_dates:
-            part += f"、最近到期：{min(active_settle_dates)[:10]}"
+            part += f"、最近到期：{min(active_settle_dates)}"
         notes.append(part)
 
     note_str = ("｜" + "；".join(notes)) if notes else ""
@@ -1023,14 +1215,14 @@ def build_earn_progress_line(
 
         candidates = [base_next_start, today_str]
         if active_sub_dates:
-            candidates.append(min(active_sub_dates)[:10])
+            candidates.append(min(active_sub_dates))
         if stale_unsettled_sub_dates:
-            candidates.append(min(stale_unsettled_sub_dates)[:10])
+            candidates.append(min(stale_unsettled_sub_dates))
         next_ed_start = min(candidates)
         return f"[資料涵蓋進度] {label}：{min_ed} ~ {max_ed}（下次補檔建議起始日：{next_ed_start}{note_str}）"
     else:
         all_sub = active_sub_dates + stale_unsettled_sub_dates
-        earliest_sub = min(all_sub)[:10] if all_sub else today_str
+        earliest_sub = min(all_sub) if all_sub else today_str
         return f"[資料涵蓋進度] {label}：尚無歷史 CSV（建議補檔起始日：{earliest_sub}{note_str}）"
 
 
@@ -1104,7 +1296,7 @@ def print_onboarding_guide():
     print(f"目前 ./{IMPORT_FOLDER} 資料夾內尚無任何報表，且尚未啟用幣安 API。")
     print("請依照以下 3 步驟完成設定：")
     print(f"  1. 複製 {SECRETS_EXAMPLE_FILE} 並改名為 {SECRETS_FILE}，填入唯讀 API Key 並將 USE_BINANCE_API 設為 true。")
-    print(f"  2. 至幣安網頁【訂單】->【資產記錄】->【總覽】右上角下載圖示（簡中為【导出流水明细】），下載 .zip 壓縮檔直接放入 ./{IMPORT_FOLDER}。")
+    print(f"  2. 至幣安網頁「數據下載中心」選擇【資產歷史記錄 - 資金流水】（簡中為【资产历史记录 - 资金流水】）並選 CSV 格式，下載 .zip 壓縮檔直接放入 ./{IMPORT_FOLDER}。")
     print("  3. 再次執行 python main.py 即可自動計算所有持倉均價與損益（詳細步驟請參閱 README.md）。")
     print("=" * 60)
 
@@ -1298,11 +1490,24 @@ def main():
                 settle_p = parse_number(get_col_value(r, ("结算价格", "結算價格", "Settlement Price", "Settle Price"))) or 0.0
                 sub_amt, sub_coin = parse_amt_coin(get_col_value(r, ("认购金额", "認購金額", "訂閱金額", "申購金額", "Subscription Amount", "Invest Amount")))
                 settle_amt, settle_coin = parse_amt_coin(get_col_value(r, ("结算金额", "結算金額", "Settlement Amount", "Settle Amount")))
+                apr_pct = parse_apr_pct(
+                    get_col_value(r, ("APR", "年化收益率", "预计年化收益率", "預計年化收益率", "参考年化", "參考年化", "Annual Percentage Rate")),
+                    from_api=False,
+                )
+                dur_days = int(parse_number(get_col_value(r, ("期限", "天期", "天数", "天數", "Duration", "Tenor"))) or 0)
+                if dur_days <= 0:
+                    dur_days = calc_duration_days(sub_dt, settle_dt)
 
                 if not status or not sub_coin or sub_amt <= 0:
                     continue
                 parsed_row_cnt += 1
                 raw_dual_parsed += 1
+
+                exe_coin = ""
+                if "/" in product:
+                    p_parts = product.split("/")
+                    if len(p_parts) == 2:
+                        exe_coin = p_parts[0] if order_type == "Buy Low" else p_parts[1]
 
                 order_key = (product, order_type, sub_dt, settle_dt, sub_coin, round(sub_amt, 8), round(target_p, 8))
                 record = {
@@ -1311,10 +1516,13 @@ def main():
                     "product": product,
                     "sub_dt": sub_dt,
                     "settle_dt": settle_dt,
+                    "duration": dur_days,
+                    "apr_pct": apr_pct,
                     "target_p": target_p,
                     "settle_p": settle_p,
                     "sub_amt": sub_amt,
                     "sub_coin": sub_coin,
+                    "exe_coin": exe_coin,
                     "settle_amt": settle_amt,
                     "settle_coin": settle_coin,
                 }
@@ -1369,8 +1577,11 @@ def main():
                 "order_type": order_type,
                 "sub_dt": sub_dt,
                 "settle_dt": settle_dt,
+                "duration": rec["duration"],
+                "apr_pct": rec["apr_pct"],
                 "sub_amt": sub_amt,
                 "sub_coin": sub_coin,
+                "exe_coin": rec["exe_coin"],
                 "target_p": target_p,
             })
             if sub_coin and sub_amt > 0:
@@ -1418,16 +1629,6 @@ def main():
                     "usd_cost": 0.0,
                     "remark": f"Sub {sub_dt} | Unexercised yield (target {target_p})",
                 })
-
-    if dci_api_ok:
-        open_dual_orders = api_dual_orders
-    else:
-        open_dual_orders = csv_open_dual_orders
-        if csv_subscribed_dual:
-            open_dual_holdings = dict(csv_subscribed_dual)
-            if api_connected and isinstance(wallet_snapshot, dict):
-                for c, d_amt in csv_subscribed_dual.items():
-                    wallet_snapshot[c] = wallet_snapshot.get(c, 0.0) + d_amt
 
     # 折價買幣歷史 CSV 解析（支援簡中／繁中／英文表頭與結構化跨語系去重）
     seen_disc = set()
@@ -1516,6 +1717,26 @@ def main():
 
     if raw_disc_settled > len(seen_disc):
         print(f"[折價買幣跨語系去重] 原始已結算 {raw_disc_settled} 筆 -> 去重後 {len(seen_disc)} 筆（剔除 {raw_disc_settled - len(seen_disc)} 筆重複）")
+
+    # 自動補回 API 進行中理財訂單的申購日期（CSV 比對 -> 交易流水回溯 -> 天期推算）
+    if api_dual_orders or api_discount_orders:
+        resolve_open_order_sub_dates(
+            api_dual_orders,
+            api_discount_orders,
+            dedup_dual_orders,
+            disc_csv_progress_items,
+            tx_rows,
+        )
+
+    if dci_api_ok:
+        open_dual_orders = api_dual_orders
+    else:
+        open_dual_orders = csv_open_dual_orders
+        if csv_subscribed_dual:
+            open_dual_holdings = dict(csv_subscribed_dual)
+            if api_connected and isinstance(wallet_snapshot, dict):
+                for c, d_amt in csv_subscribed_dual.items():
+                    wallet_snapshot[c] = wallet_snapshot.get(c, 0.0) + d_amt
 
     # 印出資料涵蓋進度與下次補檔建議起始日（交易流水、雙幣投資、折價買幣各自獨立顯示）
     today_str = now_local_str[:10]
@@ -1917,10 +2138,24 @@ def main():
             acc_tag = f"[{o.get('account', '主帳戶')}] " if show_acc_prefix else ""
             sub_label = o["sub_dt"] if o.get("sub_dt") else "未提供"
             settle_label = o["settle_dt"] if o.get("settle_dt") else "未提供"
+            dur_label = f"{o['duration']} 天" if o.get("duration") and o["duration"] > 0 else "未提供"
+            apr_label = f"{o['apr_pct']:.2f}%" if o.get("apr_pct") is not None else "未提供"
+            exe_payout_str, unexe_payout_str = calc_dual_estimated_payouts(o)
             print(
                 f"  {acc_tag}申購 {sub_label} ｜ 結算 {settle_label} | "
-                f"{o['product']} {o['order_type']} | {o['sub_amt']} {o['sub_coin']} @ {o['target_p']}"
+                f"{o['product']} {o['order_type']} | {o['sub_amt']} {o['sub_coin']} @ {o['target_p']} | "
+                f"天期 {dur_label} | APR {apr_label}"
             )
+            if exe_payout_str and unexe_payout_str:
+                print(
+                    f"    └ 預估結算：若達標成交 -> {exe_payout_str} ｜ 若未達標原幣退回 -> {unexe_payout_str}"
+                )
+            elif unexe_payout_str:
+                print(
+                    f"    └ 預估結算：若達標成交 -> 無法估算 ｜ 若未達標原幣退回 -> {unexe_payout_str}"
+                )
+            else:
+                print("    └ 預估結算：無法估算（缺少 APR 或天期資訊）")
 
     api_discount_orders.sort(key=lambda x: (x["settle_dt"], x["sub_dt"]))
     if api_discount_orders:
