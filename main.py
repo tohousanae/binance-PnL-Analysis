@@ -47,6 +47,11 @@ LD_TOKEN_ALIASES = {
 }
 REAL_LD_COINS = {"LDO"}
 TERMINAL_DCI_STATUSES = {"SETTLED", "PURCHASE_FAIL", "REFUNDING", "REFUND_SUCCESS", "CANCELLED", "EXPIRED"}
+EMPTY_CSV_PLACEHOLDERS = {
+    "", "nan", "none", "null", "-", "--",
+    "暂无数据", "暫無數據", "查无资料", "查無資料",
+    "no data", "no records", "no record",
+}
 SKIP_PRINCIPAL_KEYWORDS = (
     "Simple Earn Flexible Subscription", "Simple Earn Flexible Redemption",
     "Simple Earn Locked Subscription", "Simple Earn Locked Redemption",
@@ -401,6 +406,19 @@ def get_col_value(row, candidates, fallback_idx=None):
         if len(vals) > fallback_idx and vals[fallback_idx] is not None:
             return str(vals[fallback_idx]).strip()
     return ""
+
+
+def is_meaningful_csv_row(row_dict):
+    """
+    判斷 CSV 資料列是否包含實質交易內容（排除全空行，或幣安匯出無資料區間時產生的單格「暂无数据」佔位列）。
+    """
+    non_empty = 0
+    for v in row_dict.values():
+        if v is None:
+            continue
+        if str(v).strip().lower() not in EMPTY_CSV_PLACEHOLDERS:
+            non_empty += 1
+    return non_empty >= 2
 
 
 def normalize_dual_status(raw_status):
@@ -1473,14 +1491,15 @@ def main():
     for path in dual_files:
         if not path or not os.path.exists(path):
             continue
-        raw_row_cnt = 0
+        meaningful_row_cnt = 0
         parsed_row_cnt = 0
         with open(path, mode="r", encoding="utf-8-sig") as f:
             reader = csv.DictReader(f)
             headers = reader.fieldnames or []
             tz_offset = detect_header_tz_offset(headers)
             for r in reader:
-                raw_row_cnt += 1
+                if is_meaningful_csv_row(r):
+                    meaningful_row_cnt += 1
                 status = normalize_dual_status(get_col_value(r, ("状态", "狀態", "Status")))
                 order_type = normalize_dual_order_type(get_col_value(r, ("订单类型", "訂單類型", "Order Type", "Type", "Side")))
                 product = normalize_pair(get_col_value(r, ("产品", "產品", "Product", "Pair")))
@@ -1529,8 +1548,11 @@ def main():
                 existing = dedup_dual_orders.get(order_key)
                 if existing is None or (existing["status"] != "Settled" and status == "Settled"):
                     dedup_dual_orders[order_key] = record
-        if raw_row_cnt > 0 and parsed_row_cnt == 0:
-            print(f"[警告] 雙幣投資檔案 {os.path.basename(path)} 未能解析任何紀錄，偵測到的表頭為：{headers}")
+        if parsed_row_cnt == 0:
+            if meaningful_row_cnt == 0:
+                print(f"[提示] 雙幣投資檔案 {os.path.basename(path)} 內無任何紀錄（所選日期區間無資料）。")
+            else:
+                print(f"[警告] 雙幣投資檔案 {os.path.basename(path)} 未能解析任何紀錄，偵測到的表頭為：{headers}")
 
     if raw_dual_parsed > len(dedup_dual_orders):
         print(f"[雙幣投資跨語系去重] 原始讀取 {raw_dual_parsed} 筆 -> 去重後 {len(dedup_dual_orders)} 筆（剔除 {raw_dual_parsed - len(dedup_dual_orders)} 筆重複）")
@@ -1638,14 +1660,15 @@ def main():
     for path in discount_files:
         if not path or not os.path.exists(path):
             continue
-        raw_row_cnt = 0
+        meaningful_row_cnt = 0
         parsed_row_cnt = 0
         with open(path, mode="r", encoding="utf-8-sig") as f:
             reader = csv.DictReader(f)
             headers = reader.fieldnames or []
             tz_offset = detect_header_tz_offset(headers)
             for r in reader:
-                raw_row_cnt += 1
+                if is_meaningful_csv_row(r):
+                    meaningful_row_cnt += 1
                 settle_dt = normalize_dt(get_col_value(r, ("结算日期", "結算日期", "Settlement Date", "Settle Date")), offset_hours=tz_offset)
                 sub_dt = normalize_dt(get_col_value(r, ("订阅日期", "訂閱日期", "訂購日期", "申購日期", "Subscription Date", "Subscribe Date")), offset_hours=tz_offset)
                 pair = normalize_pair(get_col_value(r, ("交易对", "交易對", "Pair", "Trading Pair", "Symbol")))
@@ -1712,8 +1735,11 @@ def main():
                         "usd_cost": used_stable,
                         "remark": f"Sub {sub_dt} | {used_stable:.4f} USD @ target {target_p}",
                     })
-        if raw_row_cnt > 0 and parsed_row_cnt == 0:
-            print(f"[警告] 折價買幣檔案 {os.path.basename(path)} 未能解析任何紀錄，偵測到的表頭為：{headers}")
+        if parsed_row_cnt == 0:
+            if meaningful_row_cnt == 0:
+                print(f"[提示] 折價買幣檔案 {os.path.basename(path)} 內無任何紀錄（所選日期區間無資料）。")
+            else:
+                print(f"[警告] 折價買幣檔案 {os.path.basename(path)} 未能解析任何紀錄，偵測到的表頭為：{headers}")
 
     if raw_disc_settled > len(seen_disc):
         print(f"[折價買幣跨語系去重] 原始已結算 {raw_disc_settled} 筆 -> 去重後 {len(seen_disc)} 筆（剔除 {raw_disc_settled - len(seen_disc)} 筆重複）")
