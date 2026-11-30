@@ -279,6 +279,8 @@ def parse_apr_pct(raw_val, from_api=False):
         return None
     if has_pct:
         return val
+    if not from_api and val > 5.0:
+        return val
     return val * 100.0
 
 
@@ -463,9 +465,9 @@ def normalize_dual_status(raw_status):
 def normalize_dual_order_type(raw_type):
     s = str(raw_type or "").strip()
     low = s.lower()
-    if low in {"buy low", "buy_low", "低买", "低買"}:
+    if any(k in low for k in ("buy low", "buy_low", "低买", "低買")):
         return "Buy Low"
-    if low in {"sell high", "sell_high", "高卖", "高賣"}:
+    if any(k in low for k in ("sell high", "sell_high", "高卖", "高賣")):
         return "Sell High"
     return s
 
@@ -536,17 +538,17 @@ def auto_discover_files(base_dir=IMPORT_FOLDER):
 
             low_header = header_line.lower()
 
-            # 優先偵測具備「敲出價格」特徵的折扣購買報表，避免被一般雙幣表頭誤判
+            # 優先偵測具備「敲出價」特徵的折扣購買報表，避免被一般雙幣表頭誤判
             is_disc_name = any(k in low_name for k in ("折价", "折價", "折扣", "discount", "accumulator"))
             is_disc_header = (
-                any(k in low_header for k in ("目标买入价格", "目標買入價格", "target buy price", "strike price"))
-                and any(k in low_header for k in ("敲出价格", "敲出價格", "門檻價", "门槛价", "knock-out price", "knockout price"))
+                any(k in low_header for k in ("目标买入价", "目標買入價", "target buy price", "strike price"))
+                and any(k in low_header for k in ("敲出价", "敲出價", "門檻價", "门槛价", "knock-out price", "knockout price"))
             )
 
             is_dual_name = any(k in low_name for k in ("双币", "雙幣", "dual"))
             is_dual_header = (
                 any(k in low_header for k in ("订单类型", "訂單類型", "order type"))
-                and any(k in low_header for k in ("目标价格", "目標價格", "target price", "strike price"))
+                and any(k in low_header for k in ("目标价", "目標價", "target price", "strike price"))
             )
 
             is_onchain_name = any(k in low_name for k in ("链上", "鏈上", "on-chain", "onchain", "staking"))
@@ -1130,11 +1132,11 @@ def resolve_open_order_sub_dates(api_dual_orders, api_discount_orders, dedup_dua
                 op_low = r["op"].lower()
                 is_dual_sub = (
                     ("dual" in op_low or "双币" in op_low or "雙幣" in op_low)
-                    and ("sub" in op_low or "申购" in op_low or "申購" in op_low or "认购" in op_low or "認購" in op_low)
+                    and r["change"] < 0
                 )
                 if not is_dual_sub:
                     continue
-                if r["coin"] == o["sub_coin"] and r["change"] < 0 and abs(abs(r["change"]) - o["sub_amt"]) <= 1e-8:
+                if r["coin"] == o["sub_coin"] and abs(abs(r["change"]) - o["sub_amt"]) <= 1e-8:
                     if not o["settle_dt"] or r["time"] <= o["settle_dt"]:
                         best_idx = idx
                         break
@@ -1174,11 +1176,11 @@ def resolve_open_order_sub_dates(api_dual_orders, api_discount_orders, dedup_dua
                 op_low = r["op"].lower()
                 is_disc_sub = (
                     ("discount" in op_low or "accumulator" in op_low or "折价" in op_low or "折價" in op_low or "折扣" in op_low)
-                    and ("sub" in op_low or "申购" in op_low or "申購" in op_low or "认购" in op_low or "認購" in op_low)
+                    and r["change"] < 0
                 )
                 if not is_disc_sub:
                     continue
-                if r["coin"] == o["sub_coin"] and r["change"] < 0 and abs(abs(r["change"]) - o["sub_amt"]) <= 1e-8:
+                if r["coin"] == o["sub_coin"] and abs(abs(r["change"]) - o["sub_amt"]) <= 1e-8:
                     if not o["settle_dt"] or r["time"] <= o["settle_dt"]:
                         best_idx = idx
                         break
@@ -1818,43 +1820,58 @@ def main():
         if status != "Settled" or not settle_coin:
             continue
 
-        if order_type == "Buy Low" and settle_coin not in STABLECOINS:
-            prin_qty = (sub_amt / target_p) if target_p > 0 else settle_amt
-            prin_qty = min(prin_qty, settle_amt)
-            int_qty = max(0.0, settle_amt - prin_qty)
-            events.append({
-                "time": settle_dt,
-                "kind": "BUY",
-                "src": f"Dual_BuyLow_{product}",
-                "coin": settle_coin,
-                "prin_qty": prin_qty,
-                "int_qty": int_qty,
-                "usd_cost": sub_amt,
-                "remark": f"Sub {sub_dt} | {sub_amt} {sub_coin} @ target {target_p} (settle {settle_p})",
-            })
-        elif order_type == "Sell High" and settle_coin in STABLECOINS:
-            events.append({
-                "time": settle_dt,
-                "kind": "SELL",
-                "src": f"Dual_SellHigh_Exercised_{product}",
-                "coin": sub_coin,
-                "sell_qty": sub_amt,
-                "usd_proceeds": settle_amt,
-                "remark": f"Sub {sub_dt} | {sub_amt} {sub_coin} @ target {target_p} -> {settle_amt:.4f} {settle_coin}",
-            })
-        elif order_type == "Sell High" and settle_coin not in STABLECOINS:
-            prin_qty = min(sub_amt, settle_amt)
-            int_qty = max(0.0, settle_amt - prin_qty)
-            if int_qty > 1e-12:
+        if settle_coin == sub_coin:
+            # 未達標成交：退回原申購幣種（本金 + 利息）
+            if settle_coin not in STABLECOINS:
+                prin_qty = min(sub_amt, settle_amt)
+                int_qty = max(0.0, settle_amt - prin_qty)
+                if int_qty > 1e-12:
+                    events.append({
+                        "time": settle_dt,
+                        "kind": "BUY",
+                        "src": f"Dual_Unexercised_Yield_{product}",
+                        "coin": settle_coin,
+                        "prin_qty": 0.0,
+                        "int_qty": int_qty,
+                        "usd_cost": 0.0,
+                        "remark": f"Sub {sub_dt} | Unexercised yield (target {target_p})",
+                    })
+        else:
+            # 達標成交：已轉換為另一幣種
+            if order_type == "Buy Low" and sub_coin in STABLECOINS and settle_coin not in STABLECOINS:
+                prin_qty = (sub_amt / target_p) if target_p > 0 else settle_amt
+                prin_qty = min(prin_qty, settle_amt)
+                int_qty = max(0.0, settle_amt - prin_qty)
                 events.append({
                     "time": settle_dt,
                     "kind": "BUY",
-                    "src": f"Dual_SellHigh_Yield_{product}",
+                    "src": f"Dual_BuyLow_{product}",
                     "coin": settle_coin,
-                    "prin_qty": 0.0,
+                    "prin_qty": prin_qty,
                     "int_qty": int_qty,
-                    "usd_cost": 0.0,
-                    "remark": f"Sub {sub_dt} | Unexercised yield (target {target_p})",
+                    "usd_cost": sub_amt,
+                    "remark": f"Sub {sub_dt} | {sub_amt} {sub_coin} @ target {target_p} (settle {settle_p})",
+                })
+            elif order_type == "Sell High" and sub_coin not in STABLECOINS and settle_coin in STABLECOINS:
+                events.append({
+                    "time": settle_dt,
+                    "kind": "SELL",
+                    "src": f"Dual_SellHigh_Exercised_{product}",
+                    "coin": sub_coin,
+                    "sell_qty": sub_amt,
+                    "usd_proceeds": settle_amt,
+                    "remark": f"Sub {sub_dt} | {sub_amt} {sub_coin} @ target {target_p} -> {settle_amt:.4f} {settle_coin}",
+                })
+            else:
+                # 幣本位雙幣交易對成交（如 ETH/BTC）：走 SWAP 繼承原始買入成本
+                events.append({
+                    "time": settle_dt,
+                    "kind": "SWAP",
+                    "src": f"Dual_CryptoSwap_{product}",
+                    "outflows": {sub_coin: sub_amt},
+                    "inflows": {settle_coin: settle_amt},
+                    "fees": {},
+                    "remark": f"Sub {sub_dt} | {sub_amt} {sub_coin} @ target {target_p} -> {settle_amt} {settle_coin}",
                 })
 
     # 折扣購買（Discount Buy / 折扣买币 / 折價買幣）歷史 CSV 解析
@@ -1919,7 +1936,14 @@ def main():
                     continue
                 seen_disc.add(dedup_key)
 
-                target_coin = pair.split("/")[0].upper() if "/" in pair else "ETH"
+                settled_non_stable = [c_part for c_part, _ in settle_sig_parts if c_part not in STABLECOINS]
+                if settled_non_stable:
+                    target_coin = settled_non_stable[0]
+                elif "/" in pair:
+                    target_coin = pair.split("/")[0].upper()
+                else:
+                    target_coin = re.sub(r"(USDT|USDC|FDUSD|BUSD|TUSD|DAI|USDP|USD1)$", "", pair) or "ETH"
+
                 if sub_coin:
                     all_coins.add(sub_coin)
                 all_coins.add(target_coin)
@@ -1930,6 +1954,9 @@ def main():
                     used_stable = max(0.0, sub_amt - stable_back) if stable_back > 0 else sub_amt
                     prin_qty = min(asset_qty, used_stable / target_p) if target_p > 0 else asset_qty
                     int_qty = max(0.0, asset_qty - prin_qty)
+                    if int_qty <= 1e-7:
+                        prin_qty = asset_qty
+                        int_qty = 0.0
                     events.append({
                         "time": settle_dt,
                         "kind": "BUY",
@@ -2038,13 +2065,14 @@ def main():
     if disc_progress:
         print(disc_progress)
 
-    # 交易流水解析引擎
+    # 交易流水解析引擎（過濾中英文雙幣投資、雙幣 RFQ 與折扣購買流水，避免與獨立理財報表重複計帳）
     non_struct_rows = [
         r for r in tx_rows
-        if not re.search(r"dual|discount", r["op"], flags=re.IGNORECASE)
+        if not re.search(r"dual|discount|accumulator|双币|雙幣|折价|折價|折扣", r["op"], flags=re.IGNORECASE)
     ]
-    convert_rows = [r for r in non_struct_rows if r["op"] == "Binance Convert"]
-    regular_rows = [r for r in non_struct_rows if r["op"] != "Binance Convert"]
+    convert_ops = {"binance convert", "convert", "闪兑", "閃兌"}
+    convert_rows = [r for r in non_struct_rows if r["op"].strip().lower() in convert_ops]
+    regular_rows = [r for r in non_struct_rows if r["op"].strip().lower() not in convert_ops]
 
     grouped_tx = defaultdict(list)
     for r in regular_rows:
@@ -2078,6 +2106,9 @@ def main():
         # 4. 現貨、網格、馬丁格爾、定投、小額兌換 BNB、鏈上質押憑證（ETH <-> WBETH）合併
         if op in TRADE_LEG_OPS:
             grouped_tx[(r["time"], r["acc_cat"], "SPOT_OR_STRATEGY_TRADE", r["remark"])].append(r)
+        elif any(k in op.lower() for k in ("auto-invest", "定投")):
+            # 定投常由 Spot/Funding 扣款並直接申購至 Earn，跨帳戶合併以免漏算買入成本
+            grouped_tx[(r["time"], "AUTO_INVEST", "AUTO_INVEST", r["remark"])].append(r)
         else:
             grouped_tx[(r["time"], r["acc_cat"], op, r["remark"])].append(r)
 
@@ -2227,8 +2258,8 @@ def main():
                 elif out_c in FIAT_CURRENCIES:
                     total_transferred_usd += out_q * prices.get(out_c, 0.0)
                 else:
-                    _, _, val_usd = consume_liquid(out_c, out_q)
-                    if val_usd <= 0 and prices.get(out_c, 0.0) > 0:
+                    taken_q, _, val_usd = consume_liquid(out_c, out_q)
+                    if taken_q <= 1e-12 and prices.get(out_c, 0.0) > 0:
                         val_usd = out_q * prices[out_c]
                     total_transferred_usd += val_usd
             inflows = ev["inflows"]
