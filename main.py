@@ -79,13 +79,14 @@ IGNORE_LOAN_KEYWORDS = (
     "借币", "借幣", "还币", "還幣", "借款", "还款", "還款"
 )
 
-# 免費利息、空投、獎勵、返佣、打賞與紅包關鍵字
+# 免費利息、空投、獎勵、返佣、打賞與紅包關鍵字（精確匹配收益與獎勵，避免誤判同幣種質押本金贖回）
 REWARD_KEYWORDS = (
     "Interest", "Reward", "Distribution", "Airdrop", "Referral", "Cashback",
     "Launchpool", "Megadrop", "HODLer", "Rebate", "Bonus", "Crypto Box", "Voucher",
     "On-Chain", "Staking Reward", "Gift Card", "Tip",
     "利息", "收益", "分发", "分發", "发放", "發放", "空投", "返佣", "回馈", "回饋",
-    "奖励", "獎勵", "红包", "紅包", "链上", "鏈上", "质押", "質押", "礼品卡", "禮品卡", "打赏", "打賞"
+    "奖励", "獎勵", "红包", "紅包", "链上收益", "鏈上收益", "链上奖励", "鏈上獎勵",
+    "质押收益", "質押收益", "质押奖励", "質押獎勵", "礼品卡", "禮品卡", "打赏", "打賞"
 )
 
 FEE_KEYWORDS = ("Fee", "Commission", "Margin Interest", "手续费", "手續費", "杠杆利息", "槓桿利息")
@@ -98,6 +99,9 @@ WITHDRAW_KEYWORDS = (
 TRADE_LEG_OPS = {
     "Transaction Buy", "Transaction Spend", "Transaction Sold",
     "Transaction Revenue", "Transaction Fee", "Fee",
+    "交易买入", "交易買入", "交易花费", "交易花費",
+    "交易卖出", "交易賣出", "交易收入", "交易手续费", "交易手續費",
+    "手续费", "手續費",
 }
 FUTURES_KEYWORDS = (
     "futures", "Realized Profit and Loss", "Funding Fee", "Insurance Clear",
@@ -282,6 +286,17 @@ def format_coin_amt(amt, coin):
     if coin in STABLECOINS:
         return f"{amt:.4f} {coin}"
     return f"{amt:.6f} {coin}"
+
+
+def format_usd_price(val):
+    """針對一般幣種顯示 2 位小數；針對單價低於 0.01 USD 的低價幣（如 PEPE、BTTC）自動保留有效小數位數。"""
+    v = float(val or 0.0)
+    if v <= 0:
+        return "0.00"
+    if v < 0.01:
+        s = f"{v:.8f}".rstrip("0").rstrip(".")
+        return s if s else "0.00"
+    return f"{v:,.2f}"
 
 
 def calc_dual_estimated_payouts(order):
@@ -521,16 +536,17 @@ def auto_discover_files(base_dir=IMPORT_FOLDER):
 
             low_header = header_line.lower()
 
+            # 優先偵測具備「敲出價格」特徵的折扣購買報表，避免被一般雙幣表頭誤判
+            is_disc_name = any(k in low_name for k in ("折价", "折價", "折扣", "discount", "accumulator"))
+            is_disc_header = (
+                any(k in low_header for k in ("目标买入价格", "目標買入價格", "target buy price", "strike price"))
+                and any(k in low_header for k in ("敲出价格", "敲出價格", "門檻價", "门槛价", "knock-out price", "knockout price"))
+            )
+
             is_dual_name = any(k in low_name for k in ("双币", "雙幣", "dual"))
             is_dual_header = (
                 any(k in low_header for k in ("订单类型", "訂單類型", "order type"))
                 and any(k in low_header for k in ("目标价格", "目標價格", "target price", "strike price"))
-            )
-
-            is_disc_name = any(k in low_name for k in ("折价", "折價", "折扣", "discount", "accumulator"))
-            is_disc_header = (
-                any(k in low_header for k in ("目标买入价格", "目標買入價格", "target buy price"))
-                and any(k in low_header for k in ("敲出价格", "敲出價格", "門檻價", "门槛价", "knock-out price", "knockout price"))
             )
 
             is_onchain_name = any(k in low_name for k in ("链上", "鏈上", "on-chain", "onchain", "staking"))
@@ -549,10 +565,10 @@ def auto_discover_files(base_dir=IMPORT_FOLDER):
                 and any(k in low_header for k in ("change", "变更", "變更", "变化", "變化", "变动", "變動"))
             )
 
-            if is_dual_name or is_dual_header:
-                dual_files.append(fp)
-            elif is_disc_name or is_disc_header:
+            if is_disc_name or is_disc_header:
                 discount_files.append(fp)
+            elif is_dual_name or is_dual_header:
+                dual_files.append(fp)
             elif is_onchain_name or is_onchain_header:
                 onchain_files.append(fp)
             elif is_tx_name or is_tx_header:
@@ -1029,7 +1045,7 @@ def fetch_all_binance_accounts(accounts, known_coins=None, bot_extra_holdings=No
                 any_acc_ok = True
             if res["futures_api_ok"]:
                 any_futures_ok = True
-            if res.get("options_api_ok"):
+            if res["options_api_ok"]:
                 any_options_ok = True
 
             for c, val in res["snap"].items():
@@ -1371,15 +1387,23 @@ def build_earn_progress_line(
         return f"[資料涵蓋進度] {label}：尚無歷史 CSV（建議補檔起始日：{earliest_sub}{note_str}）"
 
 
-def export_csv_reports(export_dir, summary_rows, detail_rows, futures_rows=None, options_rows=None):
+def export_csv_reports(
+    export_dir,
+    summary_rows,
+    detail_rows,
+    futures_rows=None,
+    options_rows=None,
+    open_earn_rows=None,
+):
     """
-    將全幣種損益統計摘要、逐筆交易明細、合約與期權損益統計匯出至 export 資料夾。
+    將全幣種損益統計摘要、逐筆交易明細、合約、期權與進行中進階理財明細匯出至 export 資料夾。
     """
     os.makedirs(export_dir, exist_ok=True)
     summary_path = os.path.join(export_dir, "全幣種損益統計摘要.csv")
     detail_path = os.path.join(export_dir, "全幣種逐筆交易明細.csv")
     futures_path = os.path.join(export_dir, "合約帳戶損益統計.csv")
     options_path = os.path.join(export_dir, "期權帳戶損益統計.csv")
+    open_earn_path = os.path.join(export_dir, "進行中進階理財明細.csv")
 
     summary_fields = [
         "Coin",
@@ -1446,6 +1470,29 @@ def export_csv_reports(export_dir, summary_rows, detail_rows, futures_rows=None,
             writer.writeheader()
             writer.writerows(options_rows)
         exported.append(options_path)
+
+    if open_earn_rows:
+        open_earn_fields = [
+            "Account",
+            "Category",
+            "Product",
+            "Order_Type",
+            "Subscribe_Time",
+            "Settle_Time",
+            "Duration_Days",
+            "APR_Pct",
+            "Invest_Amount",
+            "Invest_Coin",
+            "Target_Price",
+            "KnockOut_Price",
+            "Est_Exercised_Payout",
+            "Est_Unexercised_Payout",
+        ]
+        with open(open_earn_path, mode="w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=open_earn_fields)
+            writer.writeheader()
+            writer.writerows(open_earn_rows)
+        exported.append(open_earn_path)
 
     return exported
 
@@ -1521,7 +1568,7 @@ def main():
         if api_snap is not None:
             api_connected = True
             wallet_snapshot = api_snap
-            open_dual_holdings = api_dual or {}
+            open_dual_holdings = dict(api_dual or {})
 
     if not tx_files and not dual_files and not discount_files and not onchain_files and not api_connected:
         print_onboarding_guide()
@@ -1950,9 +1997,9 @@ def main():
     else:
         open_dual_orders = csv_open_dual_orders
         if csv_subscribed_dual:
-            open_dual_holdings = dict(csv_subscribed_dual)
-            if api_connected and isinstance(wallet_snapshot, dict):
-                for c, d_amt in csv_subscribed_dual.items():
+            for c, d_amt in csv_subscribed_dual.items():
+                open_dual_holdings[c] = open_dual_holdings.get(c, 0.0) + d_amt
+                if api_connected and isinstance(wallet_snapshot, dict):
                     wallet_snapshot[c] = wallet_snapshot.get(c, 0.0) + d_amt
 
     # 印出資料涵蓋進度與下次補檔建議起始日
@@ -2102,24 +2149,25 @@ def main():
                         "prin_qty": 0.0, "int_qty": in_q, "usd_cost": 0.0,
                         "remark": remark or "Earn / On-Chain Interest & Reward"
                     })
-                elif is_c2c_fiat:
+                elif is_c2c_fiat or is_deposit:
+                    has_override = t_str in fiat_overrides
                     override_usd = float(fiat_overrides.get(t_str, 0.0))
-                    if override_usd <= 0:
+                    if not has_override:
                         missing_cost_records.append((t_str, in_c, in_q, op))
-                    events.append({
-                        "time": t_str, "kind": "BUY", "src": op, "coin": in_c,
-                        "prin_qty": in_q, "int_qty": 0.0, "usd_cost": override_usd,
-                        "remark": remark or ("C2C / Fiat Buy (Manual USD Cost)" if override_usd > 0 else "C2C / Fiat Buy (Unrecorded Fiat Cost)")
-                    })
-                elif is_deposit:
-                    override_usd = float(fiat_overrides.get(t_str, 0.0))
-                    if override_usd <= 0:
-                        missing_cost_records.append((t_str, in_c, in_q, op))
-                    events.append({
-                        "time": t_str, "kind": "BUY", "src": op, "coin": in_c,
-                        "prin_qty": in_q, "int_qty": 0.0, "usd_cost": override_usd,
-                        "remark": remark or "External Deposit"
-                    })
+                    # 若使用者明確在 FIAT_BUY_COST_OVERRIDES 填入 0，代表確認為零成本空投/水龍頭轉入，歸入 int_qty 不稀釋純買入均價
+                    if has_override and override_usd <= 0:
+                        events.append({
+                            "time": t_str, "kind": "BUY", "src": op, "coin": in_c,
+                            "prin_qty": 0.0, "int_qty": in_q, "usd_cost": 0.0,
+                            "remark": remark or "Confirmed Zero-Cost Transfer / Faucet"
+                        })
+                    else:
+                        default_rem = "C2C / Fiat Buy" if is_c2c_fiat else "External Deposit"
+                        events.append({
+                            "time": t_str, "kind": "BUY", "src": op, "coin": in_c,
+                            "prin_qty": in_q, "int_qty": 0.0, "usd_cost": override_usd,
+                            "remark": remark or (f"{default_rem} (Manual USD Cost)" if override_usd > 0 else f"{default_rem} (Unrecorded Cost)")
+                        })
         elif outflows and not inflows:
             is_withdraw = any(k.lower() in op.lower() for k in WITHDRAW_KEYWORDS)
             for out_c, out_q in outflows.items():
@@ -2288,6 +2336,9 @@ def main():
             total_non_stable_unrealized_usd += u_pnl
         total_non_stable_realized_usd += r_pnl
 
+        p_buy_avg = pure_buy_avg(coin)
+        n_be_avg = net_breakeven_avg(coin)
+
         summary_rows.append({
             "Coin": coin,
             "Total_Qty": round(q, 10),
@@ -2295,9 +2346,9 @@ def main():
             "Locked_Dual_Qty": round(locked_qty[coin], 10),
             "Rewards_Qty": round(r_qty, 10),
             "Cost_Basis_USD": round(c_usd, 6),
-            "Pure_Buy_Avg_USD": round(pure_buy_avg(coin), 6),
-            "Net_Breakeven_Avg_USD": round(net_breakeven_avg(coin), 6),
-            "Current_Price_USD": round(p_now, 6),
+            "Pure_Buy_Avg_USD": round(p_buy_avg, 8),
+            "Net_Breakeven_Avg_USD": round(n_be_avg, 8),
+            "Current_Price_USD": round(p_now, 8),
             "Price_Source": p_src,
             "Realized_PnL_USD": round(r_pnl, 6),
             "Unrealized_PnL_USD": round(u_pnl, 6),
@@ -2308,9 +2359,9 @@ def main():
         print(f"\n【{coin}】")
         print(f"  真實總持倉數量     : {q:.10f} {coin}（可用/活期/質押 {liquid_qty[coin]:.10f} + 進階理財鎖倉 {locked_qty[coin]:.6f}）")
         print(f"  累積賺取免費幣息   : +{r_qty:.10f} {coin}")
-        print(f"  純買入平均價格     : {pure_buy_avg(coin):,.2f} USD")
-        print(f"  含息損益兩平價格   : {net_breakeven_avg(coin):,.2f} USD")
-        print(f"  目前市場即時現價   : {p_now:,.2f} USD（來源：{p_src}）")
+        print(f"  純買入平均價格     : {format_usd_price(p_buy_avg)} USD")
+        print(f"  含息損益兩平價格   : {format_usd_price(n_be_avg)} USD")
+        print(f"  目前市場即時現價   : {format_usd_price(p_now)} USD（來源：{p_src}）")
         print(f"  歷史賣出已實現盈虧 : {r_pnl:+,.2f} USD")
         print(f"  目前持倉未實現盈虧 : {u_pnl:+,.2f} USD")
 
@@ -2330,7 +2381,7 @@ def main():
             "CSV_Realized_And_Funding_PnL": round(csv_fpnl, 8),
             "API_Wallet_Balance": round(api_fbal, 8),
             "API_Unrealized_PnL": round(api_funpnl, 8),
-            "Current_Price_USD": round(p_now, 6),
+            "Current_Price_USD": round(p_now, 8),
             "Estimated_Total_Value_USD": round(est_usd, 6),
         })
 
@@ -2366,7 +2417,7 @@ def main():
             "CSV_Options_PnL": round(csv_opnl, 8),
             "API_Options_Equity": round(api_oeq, 8),
             "API_Unrealized_PnL": round(api_oun, 8),
-            "Current_Price_USD": round(p_now, 6),
+            "Current_Price_USD": round(p_now, 8),
             "Estimated_Total_Value_USD": round(est_usd, 6),
         })
 
@@ -2403,7 +2454,47 @@ def main():
         print(f"\n[待補成本提醒] 偵測到 {len(missing_cost_records)} 筆 C2C 買幣或外部轉入紀錄尚未填寫美金成本（目前以 $0 計算）：")
         for m_dt, m_coin, m_qty, m_op in missing_cost_records:
             print(f'  "{m_dt}": 0.0,  # {m_op} | +{m_qty:.8f} {m_coin}')
-        print(f"  -> 若需計入成本，可將上述時間複製貼入 {SECRETS_FILE} 的 FIAT_BUY_COST_OVERRIDES 欄位中。")
+        print(f"  -> 若需計入成本（或填 0 確認為免費外部空投），可將上述時間複製貼入 {SECRETS_FILE} 的 FIAT_BUY_COST_OVERRIDES 欄位中。")
+
+    open_dual_orders.sort(key=lambda x: (x["settle_dt"], x["sub_dt"]))
+    api_discount_orders.sort(key=lambda x: (x["settle_dt"], x["sub_dt"]))
+
+    open_earn_rows = []
+    for o in open_dual_orders:
+        exe_payout_str, unexe_payout_str = calc_dual_estimated_payouts(o)
+        open_earn_rows.append({
+            "Account": o.get("account", "主帳戶"),
+            "Category": "Dual Investment",
+            "Product": o.get("product", ""),
+            "Order_Type": o.get("order_type", ""),
+            "Subscribe_Time": o.get("sub_dt", ""),
+            "Settle_Time": o.get("settle_dt", ""),
+            "Duration_Days": o.get("duration") or "",
+            "APR_Pct": round(o["apr_pct"], 4) if o.get("apr_pct") is not None else "",
+            "Invest_Amount": o.get("sub_amt", 0.0),
+            "Invest_Coin": o.get("sub_coin", ""),
+            "Target_Price": o.get("target_p", 0.0),
+            "KnockOut_Price": "",
+            "Est_Exercised_Payout": exe_payout_str or "",
+            "Est_Unexercised_Payout": unexe_payout_str or "",
+        })
+    for o in api_discount_orders:
+        open_earn_rows.append({
+            "Account": o.get("account", "主帳戶"),
+            "Category": "Discount Buy",
+            "Product": o.get("pair", ""),
+            "Order_Type": "Discount Buy",
+            "Subscribe_Time": o.get("sub_dt", ""),
+            "Settle_Time": o.get("settle_dt", ""),
+            "Duration_Days": o.get("duration") or "",
+            "APR_Pct": "",
+            "Invest_Amount": o.get("sub_amt", 0.0),
+            "Invest_Coin": o.get("sub_coin", ""),
+            "Target_Price": o.get("strike_p", 0.0),
+            "KnockOut_Price": o.get("knockout_p", 0.0),
+            "Est_Exercised_Payout": "",
+            "Est_Unexercised_Payout": "",
+        })
 
     exported_paths = export_csv_reports(
         EXPORT_FOLDER,
@@ -2411,12 +2502,12 @@ def main():
         trade_history,
         futures_rows=futures_rows,
         options_rows=options_rows,
+        open_earn_rows=open_earn_rows,
     )
     print(f"\n[匯出完成] 已輸出至 ./{EXPORT_FOLDER} ：")
     for ep in exported_paths:
         print(f"  - {ep}")
 
-    open_dual_orders.sort(key=lambda x: (x["settle_dt"], x["sub_dt"]))
     dual_src_label = "幣安 API 即時同步" if dci_api_ok else "CSV 推算（已過濾到期訂單）"
     if open_dual_orders:
         print(f"\n=== 目前狀態為 Subscribed（持倉中）的雙幣訂單（{dual_src_label}）：{len(open_dual_orders)} 筆 ===")
@@ -2444,7 +2535,6 @@ def main():
             else:
                 print("    └ 預估結算：無法估算（缺少 APR 或天期資訊）")
 
-    api_discount_orders.sort(key=lambda x: (x["settle_dt"], x["sub_dt"]))
     if api_discount_orders:
         print(f"\n=== 目前持倉中的折扣購買訂單（幣安 API 即時同步）：{len(api_discount_orders)} 筆 ===")
         show_acc_prefix = len(resolved_accounts) > 1
