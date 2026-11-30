@@ -56,61 +56,38 @@ REAL_LD_COINS = {"LDO"}
 TERMINAL_DCI_STATUSES = {"SETTLED", "PURCHASE_FAIL", "REFUNDING", "REFUND_SUCCESS", "CANCELLED", "EXPIRED"}
 EMPTY_CSV_PLACEHOLDERS = {
     "", "nan", "none", "null", "-", "--",
-    "暂无数据", "暫無數據", "查无资料", "查無資料",
-    "no data", "no records", "no record",
+    "暂无数据", "查无资料",
 }
 
-# 同幣種內部劃轉與賺幣申贖關鍵字（若涉及不同幣種互換如 ETH -> WBETH / BNSOL，程式會自動放行作為 SWAP 繼承成本）
+# 同幣種內部劃轉與賺幣申贖關鍵字（簡體中文 CSV；若涉及不同幣種互換如 ETH -> WBETH / BNSOL，程式會自動放行作為 SWAP 繼承成本）
 SKIP_PRINCIPAL_KEYWORDS = (
-    "Simple Earn Flexible Subscription", "Simple Earn Flexible Redemption",
-    "Simple Earn Locked Subscription", "Simple Earn Locked Redemption",
-    "Savings purchase", "Savings Redemption", "Staking Purchase", "Staking Redemption",
-    "POS savings purchase", "POS savings redemption", "Launchpool Subscription",
-    "Launchpool Subscription/Redemption", "RWUSD - Subscription", "RWUSD - Redemption",
-    "BFUSD Subscription", "BFUSD Redemption", "Transfer",
-    "Inter-Wallet Transfer", "Pre Auth - Cancel",
-    "申购", "申購", "赎回", "贖回", "划转", "劃轉",
+    "申购", "赎回", "划转",
 )
 
-# 質押借幣與槓桿借還本金關鍵字（自動略過本金借還，避免誤算為買入成本）
+# 質押借幣與槓桿借還本金關鍵字（簡體中文 CSV；自動略過本金借還，避免誤算為買入成本）
 IGNORE_LOAN_KEYWORDS = (
-    "Loan", "Repay", "Borrow", "Margin Loan", "Margin Repay",
-    "Isolated Margin Loan", "Isolated Margin Repay",
-    "借币", "借幣", "还币", "還幣", "借款", "还款", "還款"
+    "借币", "还币", "借款", "还款",
 )
 
-# 免費利息、空投、獎勵、返佣、打賞與紅包關鍵字（精確匹配收益與獎勵，避免誤判同幣種質押本金贖回）
+# 免費利息、空投、獎勵、返佣、打賞與紅包關鍵字（簡體中文 CSV，含簡中介面保留之英文產品專有名詞）
 REWARD_KEYWORDS = (
-    "Interest", "Reward", "Distribution", "Airdrop", "Referral", "Cashback",
-    "Launchpool", "Megadrop", "HODLer", "Rebate", "Bonus", "Crypto Box", "Voucher",
-    "On-Chain", "Staking Reward", "Gift Card", "Tip",
-    "利息", "收益", "分发", "分發", "发放", "發放", "空投", "返佣", "回馈", "回饋",
-    "奖励", "獎勵", "红包", "紅包", "链上收益", "鏈上收益", "链上奖励", "鏈上獎勵",
-    "质押收益", "質押收益", "质押奖励", "質押獎勵", "礼品卡", "禮品卡", "打赏", "打賞"
+    "Launchpool", "Megadrop", "HODLer",
+    "利息", "收益", "分发", "发放", "空投", "返佣", "回馈",
+    "奖励", "红包", "链上收益", "链上奖励", "质押收益", "质押奖励", "礼品卡", "打赏",
 )
 
-FEE_KEYWORDS = ("Fee", "Commission", "Margin Interest", "手续费", "手續費", "杠杆利息", "槓桿利息")
-DEPOSIT_KEYWORDS = ("Deposit", "充值", "储值", "儲值")
-C2C_FIAT_KEYWORDS = ("C2C", "P2P", "Buy Crypto", "Fiat", "法币", "法幣", "买币", "買幣", "快捷买币", "快捷買幣")
-WITHDRAW_KEYWORDS = (
-    "Withdraw", "Card - Transaction", "Merchant Acquiring", "Binance Pay",
-    "提现", "提現", "提领", "提領", "支付"
-)
+FEE_KEYWORDS = ("手续费", "杠杆利息")
+DEPOSIT_KEYWORDS = ("充值",)
+C2C_FIAT_KEYWORDS = ("C2C", "P2P", "法币", "买币", "快捷买币")
+WITHDRAW_KEYWORDS = ("提现", "支付", "Binance Pay")
 TRADE_LEG_OPS = {
-    "Transaction Buy", "Transaction Spend", "Transaction Sold",
-    "Transaction Revenue", "Transaction Fee", "Fee",
-    "交易买入", "交易買入", "交易花费", "交易花費",
-    "交易卖出", "交易賣出", "交易收入", "交易手续费", "交易手續費",
-    "手续费", "手續費",
+    "交易买入", "交易花费", "交易卖出", "交易收入", "交易手续费", "手续费",
 }
 FUTURES_KEYWORDS = (
-    "futures", "Realized Profit and Loss", "Funding Fee", "Insurance Clear",
-    "Insurance Fund", "Futures Referral",
-    "合约", "合約", "已实现盈亏", "已實現盈虧", "资金费用", "資金費用", "保险基金", "保險基金"
+    "合约", "已实现盈亏", "资金费用", "保险基金",
 )
 OPTIONS_KEYWORDS = (
-    "options", "option", "Exercise", "Premium",
-    "期权", "期權", "行权", "行權", "权利金", "權利金"
+    "期权", "行权", "权利金",
 )
 
 
@@ -335,18 +312,7 @@ def calc_dual_estimated_payouts(order):
     return exercised_str, unexercised_str
 
 
-def detect_header_tz_offset(fieldnames, target_offset=8):
-    if not fieldnames:
-        return 0
-    for col in fieldnames:
-        c_low = str(col or "").strip().lower()
-        if any(k in c_low for k in ("time", "时间", "時間", "date", "日期")):
-            if "utc" in c_low and "utc+" not in c_low and "utc-" not in c_low:
-                return target_offset
-    return 0
-
-
-def normalize_dt(dt_str, offset_hours=0):
+def normalize_dt(dt_str):
     if not dt_str:
         return ""
     s = str(dt_str).strip()
@@ -362,10 +328,7 @@ def normalize_dt(dt_str, offset_hours=0):
         hh = int(m.group(4)) if m.group(4) is not None else 0
         mm = int(m.group(5)) if m.group(5) is not None else 0
         ss = int(m.group(6)) if m.group(6) is not None else 0
-        dt_obj = datetime(y, mo, d, hh, mm, ss)
-        if offset_hours:
-            dt_obj += timedelta(hours=offset_hours)
-        return dt_obj.strftime("%Y-%m-%d %H:%M:%S")
+        return datetime(y, mo, d, hh, mm, ss).strftime("%Y-%m-%d %H:%M:%S")
     if len(s) == 16:
         s += ":00"
     return s
@@ -393,26 +356,26 @@ def normalize_pair(pair_str):
 
 
 def normalize_account_category(acc_raw):
-    s = str(acc_raw or "").strip().lower()
+    s = str(acc_raw or "").strip()
     if not s:
         return ""
-    if any(k in s for k in ("spot", "现货", "現貨")):
+    if "现货" in s:
         return "SPOT"
-    if any(k in s for k in ("funding", "资金", "資金")):
+    if "资金" in s:
         return "FUNDING"
-    if any(k in s for k in ("earn", "理财", "理財", "savings", "staking", "pool")):
+    if "理财" in s:
         return "EARN"
-    if any(k in s for k in ("futures", "合约", "合約", "usd-m", "usds-m", "coin-m")):
+    if "合约" in s:
         return "FUTURES"
-    if any(k in s for k in ("options", "option", "期权", "期權")):
+    if "期权" in s:
         return "OPTIONS"
-    if any(k in s for k in ("strategy", "策略", "网格", "網格", "bot", "机器人", "機器人")):
+    if any(k in s for k in ("策略", "网格", "机器人")):
         return "STRATEGY"
-    if any(k in s for k in ("margin", "杠杆", "槓桿")):
+    if "杠杆" in s:
         return "MARGIN"
-    if any(k in s for k in ("sub", "子账户", "子帳戶")):
+    if "子账户" in s:
         return "SUBACCOUNT"
-    return s
+    return s.lower()
 
 
 def ts_ms_to_local_str(ms_val):
@@ -451,30 +414,25 @@ def is_meaningful_csv_row(row_dict):
 
 def normalize_dual_status(raw_status):
     s = str(raw_status or "").strip()
-    low = s.lower()
-    if low in {"settled", "已结算", "已結算"}:
+    if s == "已结算":
         return "Settled"
-    if low in {
-        "subscribed", "purchase_success", "active",
-        "已订阅", "已訂閱", "申购成功", "申購成功", "认购成功", "認購成功", "进行中", "進行中", "持仓中", "持倉中"
-    }:
+    if s in {"已订阅", "申购成功", "认购成功", "进行中", "持仓中"}:
         return "Subscribed"
     return s
 
 
 def normalize_dual_order_type(raw_type):
     s = str(raw_type or "").strip()
-    low = s.lower()
-    if any(k in low for k in ("buy low", "buy_low", "低买", "低買")):
+    if "低买" in s:
         return "Buy Low"
-    if any(k in low for k in ("sell high", "sell_high", "高卖", "高賣")):
+    if "高卖" in s:
         return "Sell High"
     return s
 
 
 def auto_discover_files(base_dir=IMPORT_FOLDER):
     """
-    自動掃描 import 資料夾（及其子目錄）下的新 CSV / ZIP 檔（支援簡中／繁中／英文），
+    自動掃描 import 資料夾（及其子目錄）下的簡體中文 CSV / ZIP 報表，
     涵蓋交易流水、雙幣投資（含雙幣投資 RFQ）、折扣購買（折價買幣）與鏈上收益。
     """
     os.makedirs(base_dir, exist_ok=True)
@@ -538,33 +496,30 @@ def auto_discover_files(base_dir=IMPORT_FOLDER):
 
             low_header = header_line.lower()
 
-            # 優先偵測具備「敲出價」特徵的折扣購買報表，避免被一般雙幣表頭誤判
-            is_disc_name = any(k in low_name for k in ("折价", "折價", "折扣", "discount", "accumulator"))
+            # 優先偵測具備「敲出价」特徵的簡中折扣購買報表，避免被一般雙幣表頭誤判
+            is_disc_name = any(k in low_name for k in ("折价", "折扣"))
             is_disc_header = (
-                any(k in low_header for k in ("目标买入价", "目標買入價", "target buy price", "strike price"))
-                and any(k in low_header for k in ("敲出价", "敲出價", "門檻價", "门槛价", "knock-out price", "knockout price"))
+                ("目标买入价" in low_header)
+                and any(k in low_header for k in ("敲出价", "门槛价"))
             )
 
-            is_dual_name = any(k in low_name for k in ("双币", "雙幣", "dual"))
+            is_dual_name = "双币" in low_name
             is_dual_header = (
-                any(k in low_header for k in ("订单类型", "訂單類型", "order type"))
-                and any(k in low_header for k in ("目标价", "目標價", "target price", "strike price"))
+                ("订单类型" in low_header)
+                and ("目标价" in low_header)
             )
 
-            is_onchain_name = any(k in low_name for k in ("链上", "鏈上", "on-chain", "onchain", "staking"))
+            is_onchain_name = "链上" in low_name
             is_onchain_header = (
-                any(k in low_header for k in ("质押", "質押", "staking", "protocol", "协议", "協議"))
-                and any(k in low_header for k in ("apr", "年化", "reward", "收益", "奖励", "獎勵"))
-                and not any(k in low_header for k in ("change", "变更", "變更", "变化", "變化", "变动", "變動"))
+                any(k in low_header for k in ("质押", "协议"))
+                and any(k in low_header for k in ("apr", "年化", "收益", "奖励"))
+                and not any(k in low_header for k in ("变更", "变化", "变动"))
             )
 
-            is_tx_name = any(
-                k in low_name
-                for k in ("交易流水", "资金流水", "資金流水", "流水明细", "流水明細", "交易记录", "交易記錄", "transaction", "ledger", "statement")
-            )
+            is_tx_name = any(k in low_name for k in ("交易流水", "资金流水", "流水明细", "交易记录"))
             is_tx_header = (
-                any(k in low_header for k in ("utc_time", "时间", "時間", "time"))
-                and any(k in low_header for k in ("change", "变更", "變更", "变化", "變化", "变动", "變動"))
+                ("时间" in low_header)
+                and any(k in low_header for k in ("变更", "变化", "变动"))
             )
 
             if is_disc_name or is_disc_header:
@@ -1129,11 +1084,7 @@ def resolve_open_order_sub_dates(api_dual_orders, api_discount_orders, dedup_dua
             for idx, r in enumerate(tx_rows):
                 if idx in used_dual_tx:
                     continue
-                op_low = r["op"].lower()
-                is_dual_sub = (
-                    ("dual" in op_low or "双币" in op_low or "雙幣" in op_low)
-                    and r["change"] < 0
-                )
+                is_dual_sub = ("双币" in r["op"]) and r["change"] < 0
                 if not is_dual_sub:
                     continue
                 if r["coin"] == o["sub_coin"] and abs(abs(r["change"]) - o["sub_amt"]) <= 1e-8:
@@ -1173,11 +1124,7 @@ def resolve_open_order_sub_dates(api_dual_orders, api_discount_orders, dedup_dua
             for idx, r in enumerate(tx_rows):
                 if idx in used_disc_tx:
                     continue
-                op_low = r["op"].lower()
-                is_disc_sub = (
-                    ("discount" in op_low or "accumulator" in op_low or "折价" in op_low or "折價" in op_low or "折扣" in op_low)
-                    and r["change"] < 0
-                )
+                is_disc_sub = any(k in r["op"] for k in ("折价", "折扣")) and r["change"] < 0
                 if not is_disc_sub:
                     continue
                 if r["coin"] == o["sub_coin"] and abs(abs(r["change"]) - o["sub_amt"]) <= 1e-8:
@@ -1203,7 +1150,6 @@ def resolve_open_order_sub_dates(api_dual_orders, api_discount_orders, dedup_dua
 def load_tx_rows(files):
     file_records = []
     total_raw_rows = 0
-    utc_converted_files = 0
 
     for f_idx, path in enumerate(files):
         if not path or not os.path.exists(path):
@@ -1211,20 +1157,9 @@ def load_tx_rows(files):
         grouped_by_sig = defaultdict(list)
         with open(path, mode="r", encoding="utf-8-sig") as f:
             reader = csv.DictReader(f)
-            tz_offset = detect_header_tz_offset(reader.fieldnames)
-            if tz_offset != 0:
-                utc_converted_files += 1
             for r_idx, row in enumerate(reader):
-                time_raw = get_col_value(
-                    row,
-                    ("UTC_Time", "时间", "时间(UTC+8)", "时间(UTC)", "時間", "時間(UTC+8)", "時間(UTC)", "Time"),
-                    1
-                )
-                change_raw = get_col_value(
-                    row,
-                    ("Change", "变更", "变化", "變化", "变动", "變動", "数量", "數量"),
-                    5
-                )
+                time_raw = get_col_value(row, ("时间", "时间(UTC+8)"), 1)
+                change_raw = get_col_value(row, ("变更", "变化", "变动", "数量"), 5)
                 if not time_raw or not change_raw:
                     continue
                 try:
@@ -1233,13 +1168,13 @@ def load_tx_rows(files):
                     continue
 
                 total_raw_rows += 1
-                norm_time = normalize_dt(time_raw, offset_hours=tz_offset)
-                user_id = get_col_value(row, ("User_ID", "User ID", "用户ID", "用戶ID", "UID"), 0)
-                account = get_col_value(row, ("Account", "账户", "帳戶"), 2)
+                norm_time = normalize_dt(time_raw)
+                user_id = get_col_value(row, ("用户ID", "UID"), 0)
+                account = get_col_value(row, ("账户",), 2)
                 acc_cat = normalize_account_category(account)
-                op = get_col_value(row, ("Operation", "操作", "类别", "類別"), 3)
-                coin = get_col_value(row, ("Coin", "币种", "幣種", "资产", "資產"), 4).upper()
-                remark = get_col_value(row, ("Remark", "备注", "備註"), 6)
+                op = get_col_value(row, ("操作", "类别"), 3)
+                coin = get_col_value(row, ("币种", "资产"), 4).upper()
+                remark = get_col_value(row, ("备注",), 6)
 
                 sig = (user_id, norm_time, acc_cat, coin, round(chg_val, 10))
                 grouped_by_sig[sig].append({
@@ -1267,7 +1202,7 @@ def load_tx_rows(files):
             rows.append(item)
 
     rows.sort(key=lambda x: x["order"])
-    return rows, total_raw_rows, utc_converted_files
+    return rows, total_raw_rows
 
 
 def pair_binance_convert_rows(convert_rows, max_gap_seconds=3):
@@ -1506,7 +1441,7 @@ def print_onboarding_guide():
     print(f"目前 ./{IMPORT_FOLDER} 資料夾內尚無任何報表，且尚未啟用幣安 API。")
     print("請依照以下 3 步驟完成設定：")
     print(f"  1. 複製 {SECRETS_EXAMPLE_FILE} 並改名為 {SECRETS_FILE}，填入唯讀 API Key 並將 USE_BINANCE_API 設為 true。")
-    print(f"  2. 至幣安網頁「資料下載中心」選擇【資產歷史 - 資金流水】（簡中為【资产历史 - 资金流水】）並選 CSV 格式，下載 .zip 壓縮檔直接放入 ./{IMPORT_FOLDER}。")
+    print(f"  2. 將幣安網頁切換為【简体中文】，至「数据下载中心」選擇【资产历史 - 资金流水】並選 CSV 格式，下載 .zip 壓縮檔直接放入 ./{IMPORT_FOLDER}。")
     print("  3. 再次執行 python main.py 即可自動計算所有持倉均價與損益（詳細步驟請參閱 README.md）。")
     print("=" * 60)
 
@@ -1524,11 +1459,10 @@ def main():
     print(f"[自動掃描 ./{IMPORT_FOLDER}] 交易流水 {len(tx_files)} 檔 | 雙幣投資 {len(dual_files)} 檔 | 折扣購買 {len(discount_files)} 檔{extra_scan_note}")
 
     prices, price_sources = fetch_prices(fallback_prices=fallback_prices)
-    tx_rows, raw_tx_count, utc_tx_files = load_tx_rows(tx_files)
+    tx_rows, raw_tx_count = load_tx_rows(tx_files)
     if raw_tx_count > 0:
         dup_tx_removed = raw_tx_count - len(tx_rows)
-        tz_note = f"｜已將 {utc_tx_files} 份 UTC 檔自動轉為 UTC+8" if utc_tx_files > 0 else ""
-        print(f"[交易流水跨語系去重] 原始讀取 {raw_tx_count} 筆 -> 去重後 {len(tx_rows)} 筆（剔除 {dup_tx_removed} 筆重複{tz_note}）")
+        print(f"[交易流水去重] 原始讀取 {raw_tx_count} 筆 -> 去重後 {len(tx_rows)} 筆（剔除 {dup_tx_removed} 筆重複）")
 
     all_coins = set()
     for r in tx_rows:
@@ -1692,7 +1626,7 @@ def main():
     csv_subscribed_dual = defaultdict(float)
     now_local_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    # 雙幣投資 ＆ 雙幣投資 RFQ 歷史 CSV 解析（支援簡中／繁中／英文表頭、時區自動對齊與跨語系去重）
+    # 雙幣投資 ＆ 雙幣投資 RFQ 歷史 CSV 解析（僅支援簡體中文表頭與去重）
     dedup_dual_orders = {}
     raw_dual_parsed = 0
     for path in dual_files:
@@ -1703,24 +1637,23 @@ def main():
         with open(path, mode="r", encoding="utf-8-sig") as f:
             reader = csv.DictReader(f)
             headers = reader.fieldnames or []
-            tz_offset = detect_header_tz_offset(headers)
             for r in reader:
                 if is_meaningful_csv_row(r):
                     meaningful_row_cnt += 1
-                status = normalize_dual_status(get_col_value(r, ("状态", "狀態", "Status")))
-                order_type = normalize_dual_order_type(get_col_value(r, ("订单类型", "訂單類型", "Order Type", "Type", "Side")))
-                product = normalize_pair(get_col_value(r, ("产品", "產品", "Product", "Pair")))
-                sub_dt = normalize_dt(get_col_value(r, ("订阅日期", "訂閱日期", "訂購日期", "申購日期", "Subscription Date", "Subscribe Date")), offset_hours=tz_offset)
-                settle_dt = normalize_dt(get_col_value(r, ("结算日期", "結算日期", "Settlement Date", "Settle Date")), offset_hours=tz_offset)
-                target_p = parse_number(get_col_value(r, ("目标价格", "目標價格", "Target Price", "Strike Price"))) or 0.0
-                settle_p = parse_number(get_col_value(r, ("结算价格", "結算價格", "Settlement Price", "Settle Price"))) or 0.0
-                sub_amt, sub_coin = parse_amt_coin(get_col_value(r, ("认购金额", "認購金額", "訂閱金額", "申購金額", "Subscription Amount", "Invest Amount")))
-                settle_amt, settle_coin = parse_amt_coin(get_col_value(r, ("结算金额", "結算金額", "Settlement Amount", "Settle Amount")))
+                status = normalize_dual_status(get_col_value(r, ("状态",)))
+                order_type = normalize_dual_order_type(get_col_value(r, ("订单类型",)))
+                product = normalize_pair(get_col_value(r, ("产品",)))
+                sub_dt = normalize_dt(get_col_value(r, ("订阅日期", "申购日期", "订购日期")))
+                settle_dt = normalize_dt(get_col_value(r, ("结算日期",)))
+                target_p = parse_number(get_col_value(r, ("目标价格",))) or 0.0
+                settle_p = parse_number(get_col_value(r, ("结算价格",))) or 0.0
+                sub_amt, sub_coin = parse_amt_coin(get_col_value(r, ("认购金额", "申购金额", "订阅金额")))
+                settle_amt, settle_coin = parse_amt_coin(get_col_value(r, ("结算金额",)))
                 apr_pct = parse_apr_pct(
-                    get_col_value(r, ("APR", "年化收益率", "预计年化收益率", "預計年化收益率", "参考年化", "參考年化", "Annual Percentage Rate")),
+                    get_col_value(r, ("APR", "年化收益率", "预计年化收益率", "参考年化")),
                     from_api=False,
                 )
-                dur_days = int(parse_number(get_col_value(r, ("期限", "天期", "天数", "天數", "Duration", "Tenor"))) or 0)
+                dur_days = int(parse_number(get_col_value(r, ("期限", "天期", "天数"))) or 0)
                 if dur_days <= 0:
                     dur_days = calc_duration_days(sub_dt, settle_dt)
 
@@ -1762,7 +1695,7 @@ def main():
                 print(f"[警告] 雙幣投資檔案 {os.path.basename(path)} 未能解析任何紀錄，偵測到的表頭為：{headers}")
 
     if raw_dual_parsed > len(dedup_dual_orders):
-        print(f"[雙幣投資跨語系去重] 原始讀取 {raw_dual_parsed} 筆 -> 去重後 {len(dedup_dual_orders)} 筆（剔除 {raw_dual_parsed - len(dedup_dual_orders)} 筆重複）")
+        print(f"[雙幣投資去重] 原始讀取 {raw_dual_parsed} 筆 -> 去重後 {len(dedup_dual_orders)} 筆（剔除 {raw_dual_parsed - len(dedup_dual_orders)} 筆重複）")
 
     dual_completed_dates = []
     dual_csv_progress_items = []
@@ -1874,7 +1807,7 @@ def main():
                     "remark": f"Sub {sub_dt} | {sub_amt} {sub_coin} @ target {target_p} -> {settle_amt} {settle_coin}",
                 })
 
-    # 折扣購買（Discount Buy / 折扣买币 / 折價買幣）歷史 CSV 解析
+    # 折扣購買（折扣买币 / 折价买币）歷史 CSV 解析（僅支援簡體中文表頭）
     seen_disc = set()
     raw_disc_settled = 0
     disc_completed_dates = []
@@ -1887,16 +1820,15 @@ def main():
         with open(path, mode="r", encoding="utf-8-sig") as f:
             reader = csv.DictReader(f)
             headers = reader.fieldnames or []
-            tz_offset = detect_header_tz_offset(headers)
             for r in reader:
                 if is_meaningful_csv_row(r):
                     meaningful_row_cnt += 1
-                settle_dt = normalize_dt(get_col_value(r, ("结算日期", "結算日期", "Settlement Date", "Settle Date")), offset_hours=tz_offset)
-                sub_dt = normalize_dt(get_col_value(r, ("订阅日期", "訂閱日期", "訂購日期", "申購日期", "Subscription Date", "Subscribe Date")), offset_hours=tz_offset)
-                pair = normalize_pair(get_col_value(r, ("交易对", "交易對", "Pair", "Trading Pair", "Symbol")))
-                sub_amt, sub_coin = parse_amt_coin(get_col_value(r, ("认购金额", "認購金額", "訂閱金額", "申購金額", "Subscription Amount", "Invest Amount")))
-                target_p, _ = parse_amt_coin(get_col_value(r, ("目标买入价格", "目標買入價格", "Target Buy Price", "Strike Price")))
-                settle_raw = get_col_value(r, ("结算金额", "結算金額", "Settlement Amount", "Settle Amount"))
+                settle_dt = normalize_dt(get_col_value(r, ("结算日期",)))
+                sub_dt = normalize_dt(get_col_value(r, ("订阅日期", "申购日期", "订购日期")))
+                pair = normalize_pair(get_col_value(r, ("交易对",)))
+                sub_amt, sub_coin = parse_amt_coin(get_col_value(r, ("认购金额", "申购金额", "订阅金额")))
+                target_p, _ = parse_amt_coin(get_col_value(r, ("目标买入价格",)))
+                settle_raw = get_col_value(r, ("结算金额",))
 
                 is_disc_unsettled = (not settle_raw or settle_raw.lower() == "nan" or settle_raw in ("-", "--"))
                 if sub_coin and sub_amt > 0:
@@ -1974,9 +1906,9 @@ def main():
                 print(f"[警告] 折扣購買檔案 {os.path.basename(path)} 未能解析任何紀錄，偵測到的表頭為：{headers}")
 
     if raw_disc_settled > len(seen_disc):
-        print(f"[折扣購買跨語系去重] 原始已結算 {raw_disc_settled} 筆 -> 去重後 {len(seen_disc)} 筆（剔除 {raw_disc_settled - len(seen_disc)} 筆重複）")
+        print(f"[折扣購買去重] 原始已結算 {raw_disc_settled} 筆 -> 去重後 {len(seen_disc)} 筆（剔除 {raw_disc_settled - len(seen_disc)} 筆重複）")
 
-    # 鏈上收益（On-Chain Yields / 链上赚币）獨立 CSV 解析（僅當未匯入交易流水時作為補充利息來源，避免與流水重複計息）
+    # 鏈上收益（链上赚币）獨立 CSV 解析（僅當未匯入交易流水時作為補充利息來源，避免與流水重複計息）
     if onchain_files and not tx_rows:
         seen_onchain = set()
         for path in onchain_files:
@@ -1984,15 +1916,14 @@ def main():
                 continue
             with open(path, mode="r", encoding="utf-8-sig") as f:
                 reader = csv.DictReader(f)
-                tz_offset = detect_header_tz_offset(reader.fieldnames or [])
                 for r in reader:
                     if not is_meaningful_csv_row(r):
                         continue
-                    dt_val = normalize_dt(get_col_value(r, ("时间", "時間", "Time", "Date", "发放时间", "發放時間", "Distribution Date")), offset_hours=tz_offset)
-                    rew_raw = get_col_value(r, ("奖励", "獎勵", "收益", "Reward", "Reward Amount", "Interest"))
+                    dt_val = normalize_dt(get_col_value(r, ("时间", "发放时间")))
+                    rew_raw = get_col_value(r, ("奖励", "收益"))
                     r_amt, r_coin = parse_amt_coin(rew_raw)
                     if not r_coin:
-                        r_coin = get_col_value(r, ("币种", "幣種", "Asset", "Coin")).upper()
+                        r_coin = get_col_value(r, ("币种",)).upper()
                         r_amt = parse_number(rew_raw) or 0.0
                     if dt_val and r_coin and r_amt > 0:
                         okey = (dt_val, r_coin, round(r_amt, 10))
@@ -2065,26 +1996,25 @@ def main():
     if disc_progress:
         print(disc_progress)
 
-    # 交易流水解析引擎（過濾中英文雙幣投資、雙幣 RFQ 與折扣購買流水，避免與獨立理財報表重複計帳）
+    # 交易流水解析引擎（過濾簡體中文雙幣投資、雙幣 RFQ 與折扣購買流水，避免與獨立理財報表重複計帳）
     non_struct_rows = [
         r for r in tx_rows
-        if not re.search(r"dual|discount|accumulator|双币|雙幣|折价|折價|折扣", r["op"], flags=re.IGNORECASE)
+        if not re.search(r"双币|折价|折扣", r["op"])
     ]
-    convert_ops = {"binance convert", "convert", "闪兑", "閃兌"}
-    convert_rows = [r for r in non_struct_rows if r["op"].strip().lower() in convert_ops]
-    regular_rows = [r for r in non_struct_rows if r["op"].strip().lower() not in convert_ops]
+    convert_ops = {"闪兑"}
+    convert_rows = [r for r in non_struct_rows if r["op"].strip() in convert_ops]
+    regular_rows = [r for r in non_struct_rows if r["op"].strip() not in convert_ops]
 
     grouped_tx = defaultdict(list)
     for r in regular_rows:
-        acc_lower, op, coin, chg = r["account"].lower(), r["op"], r["coin"], r["change"]
+        acc, op, coin, chg = r["account"], r["op"], r["coin"], r["change"]
 
         # 1. 合約帳戶（U本位 & 幣本位 Futures）
-        if any(k in acc_lower for k in ("futures", "合约", "合約")) or any(k in op for k in FUTURES_KEYWORDS):
-            if any(k in op for k in ("Transfer", "划转", "劃轉", "Margin Swap")):
+        if ("合约" in acc) or any(k in op for k in FUTURES_KEYWORDS):
+            if "划转" in op:
                 continue
             futures_pnl[coin] += chg
-            op_low = op.lower()
-            if "funding" in op_low or "资金" in op or "資金" in op:
+            if "资金" in op:
                 futures_breakdown[coin]["funding_fee"] += chg
             elif any(k in op for k in FEE_KEYWORDS):
                 futures_breakdown[coin]["commission"] += chg
@@ -2093,26 +2023,26 @@ def main():
             continue
 
         # 2. 歐式期權帳戶（Options）
-        if any(k in acc_lower for k in ("options", "option", "期权", "期權")) or any(k.lower() in op.lower() for k in OPTIONS_KEYWORDS):
-            if any(k in op for k in ("Transfer", "划转", "劃轉")):
+        if ("期权" in acc) or any(k in op for k in OPTIONS_KEYWORDS):
+            if "划转" in op:
                 continue
             options_pnl[coin] += chg
             continue
 
         # 3. 質押借幣與槓桿借還本金排除
-        if any(k.lower() in op.lower() for k in IGNORE_LOAN_KEYWORDS):
+        if any(k in op for k in IGNORE_LOAN_KEYWORDS):
             continue
 
         # 4. 現貨、網格、馬丁格爾、定投、小額兌換 BNB、鏈上質押憑證（ETH <-> WBETH）合併
         if op in TRADE_LEG_OPS:
             grouped_tx[(r["time"], r["acc_cat"], "SPOT_OR_STRATEGY_TRADE", r["remark"])].append(r)
-        elif any(k in op.lower() for k in ("auto-invest", "定投")):
-            # 定投常由 Spot/Funding 扣款並直接申購至 Earn，跨帳戶合併以免漏算買入成本
+        elif "定投" in op:
+            # 定投常由现货/资金扣款並直接申購至理财，跨帳戶合併以免漏算買入成本
             grouped_tx[(r["time"], "AUTO_INVEST", "AUTO_INVEST", r["remark"])].append(r)
         else:
             grouped_tx[(r["time"], r["acc_cat"], op, r["remark"])].append(r)
 
-    # 閃兌（Binance Convert）允許 ±3 秒跨列配對
+    # 閃兌（闪兑）允許 ±3 秒跨列配對
     for t_str, acc_cat, op, rem, grp in pair_binance_convert_rows(convert_rows):
         grouped_tx[(t_str, acc_cat, op, rem)].extend(grp)
 
@@ -2120,7 +2050,7 @@ def main():
         net_chg = defaultdict(float)
         fee_by_coin = defaultdict(float)
         for r in grp:
-            if any(k.lower() in r["op"].lower() for k in FEE_KEYWORDS):
+            if any(k in r["op"] for k in FEE_KEYWORDS):
                 fee_by_coin[r["coin"]] += abs(r["change"])
             else:
                 net_chg[r["coin"]] += r["change"]
@@ -2137,8 +2067,8 @@ def main():
 
         # 判斷是否為「同幣種內部劃轉／賺幣申贖」（跳過），若是「不同幣種質押兌換（如 ETH -> WBETH）」則放行作為 SWAP 繼承成本
         is_skip_op = (
-            any(k.lower() in op.lower() for k in SKIP_PRINCIPAL_KEYWORDS)
-            and not any(k.lower() in op.lower() for k in REWARD_KEYWORDS)
+            any(k in op for k in SKIP_PRINCIPAL_KEYWORDS)
+            and not any(k in op for k in REWARD_KEYWORDS)
         )
         if is_skip_op:
             distinct_out = set(outflows.keys())
@@ -2168,8 +2098,8 @@ def main():
                     "remark": remark or "Crypto-to-Crypto Swap",
                 })
         elif inflows and not outflows:
-            is_reward = any(k.lower() in op.lower() for k in REWARD_KEYWORDS)
-            is_c2c_fiat = any(k.lower() in op.lower() for k in C2C_FIAT_KEYWORDS)
+            is_reward = any(k in op for k in REWARD_KEYWORDS)
+            is_c2c_fiat = any(k in op for k in C2C_FIAT_KEYWORDS)
             is_deposit = any(k in op for k in DEPOSIT_KEYWORDS)
             for in_c, in_q in inflows.items():
                 if in_c in STABLECOINS or in_c in FIAT_CURRENCIES:
@@ -2200,7 +2130,7 @@ def main():
                             "remark": remark or (f"{default_rem} (Manual USD Cost)" if override_usd > 0 else f"{default_rem} (Unrecorded Cost)")
                         })
         elif outflows and not inflows:
-            is_withdraw = any(k.lower() in op.lower() for k in WITHDRAW_KEYWORDS)
+            is_withdraw = any(k in op for k in WITHDRAW_KEYWORDS)
             for out_c, out_q in outflows.items():
                 if out_c in STABLECOINS or out_c in FIAT_CURRENCIES:
                     continue
