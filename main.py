@@ -83,6 +83,19 @@ REWARD_KEYWORDS = (
     "crypto box", "voucher", "cashback", "campaign", "daily reward", "boost reward",
 )
 
+# 用於判斷 is_skip_op 時排除模糊字詞（"理财"/"赚币"），避免「赚币活期赎回」/「理财赎回」被誤判為零成本利息
+EXPLICIT_REWARD_KEYWORDS = tuple(k for k in REWARD_KEYWORDS if k not in ("理财", "赚币"))
+
+# 流動性質押憑證與底層幣種對照、質押贖回判斷關鍵字
+STAKING_TOKEN_UNDERLYING = {"WBETH": "ETH", "BNSOL": "SOL"}
+STAKING_UNDERLYING_TO_TOKEN = {v: k for k, v in STAKING_TOKEN_UNDERLYING.items()}
+STAKING_REDEEM_KEYWORDS = ("赎回", "redemption", "redeem", "unwrap")
+STAKING_OP_KEYWORDS = (
+    "eth 2.0", "eth staking", "eth质押", "eth 质押", "wbeth",
+    "sol staking", "sol质押", "sol 质押", "bnsol", "staking",
+)
+STAKING_EXCLUDE_KEYWORDS = ("借币", "还币", "质押借", "loan", "collateral", "simple earn", "活期", "定期")
+
 FEE_EXACT_OPS = {
     "手续费", "交易手续费", "杠杆利息",
     "fee", "transaction fee", "margin interest",
@@ -114,6 +127,23 @@ OPTIONS_KEYWORDS = (
 def contains_kw(text, keywords):
     low = str(text or "").lower()
     return any(k.lower() in low for k in keywords)
+
+
+def is_staking_redeem_operation(op, remark=""):
+    """
+    嚴格判斷是否為 ETH/SOL 流動性質押（WBETH/BNSOL）贖回作業，
+    避免把「賺幣活期申贖」或「現貨／資金劃轉」誤判為質押贖回。
+    """
+    op_low = str(op or "").strip().lower()
+    rem_low = str(remark or "").strip().lower()
+    if not contains_kw(op_low, STAKING_REDEEM_KEYWORDS):
+        return False
+    combined = f"{op_low} {rem_low}"
+    if contains_kw(combined, STAKING_EXCLUDE_KEYWORDS):
+        # 若備註明確包含 eth 2.0 / eth staking / wbeth / bnsol，僅當 op 本身不是 simple earn / 劃轉才放行
+        if contains_kw(op_low, ("simple earn", "loan", "collateral", "transfer", "划转")):
+            return False
+    return contains_kw(op_low, STAKING_OP_KEYWORDS) or contains_kw(rem_low, STAKING_OP_KEYWORDS)
 
 
 def resolve_dual_exercised_coin(product, order_type, sub_coin):
@@ -221,7 +251,6 @@ def load_secrets(secrets_path=SECRETS_FILE):
         except Exception as exc:
             print(f"[警告] 讀取 {cfg_path} 失敗：{exc}")
 
-    # 整理有效且不重複的帳戶清單（相容舊版單一 Key 與新版 ACCOUNTS 多帳戶）
     resolved_accounts = []
     seen_keys = set()
 
@@ -531,7 +560,6 @@ def auto_discover_files(base_dir=IMPORT_FOLDER):
 
             low_header = header_line.lower()
 
-            # 優先偵測具備「敲出价」特徵的折扣購買報表，避免被一般雙幣表頭誤判
             is_disc_name = any(k in low_name for k in ("折价", "折扣", "discount"))
             is_disc_header = (
                 ("目标买入价" in low_header or "target buy price" in low_header)
@@ -574,9 +602,14 @@ def auto_discover_files(base_dir=IMPORT_FOLDER):
 
 
 def fetch_prices(fallback_prices=None):
+    """
+    從幣安公開現貨行情抓回 *USDT / *USDC 價格，並額外擷取 WBETHETH / BNSOLSOL 盤口匯率，
+    離線時自動啟用備援價格（含 WBETH 對 ETH 的備援估值）。
+    """
     fb = fallback_prices if fallback_prices is not None else FALLBACK_PRICES
     prices = {coin: 1.0 for coin in STABLECOINS}
     price_sources = {coin: "穩定幣錨定(1.0)" for coin in STABLECOINS}
+    cross_prices = {}
     try:
         req = urllib.request.Request(
             "https://api.binance.com/api/v3/ticker/price",
@@ -592,6 +625,8 @@ def fetch_prices(fallback_prices=None):
                     p_val = float(item["price"])
                 except (KeyError, TypeError, ValueError):
                     continue
+                if sym in ("WBETHETH", "BNSOLSOL"):
+                    cross_prices[sym] = p_val
                 if sym.endswith("USDT") and len(sym) > 4:
                     usdt_map[sym[:-4]] = p_val
                 elif sym.endswith("USDC") and len(sym) > 4:
@@ -606,13 +641,25 @@ def fetch_prices(fallback_prices=None):
                 if coin not in STABLECOINS and coin not in prices:
                     prices[coin] = p_val
                     price_sources[coin] = "USDC"
+
+            # 若 WBETH/USDT 缺值但有 WBETH/ETH 與 ETH 報價，自動以交叉匯率補齊
+            if "WBETH" not in prices and "WBETHETH" in cross_prices and prices.get("ETH", 0.0) > 0:
+                prices["WBETH"] = cross_prices["WBETHETH"] * prices["ETH"]
+                price_sources["WBETH"] = "WBETH/ETH交叉換算"
+            if "BNSOL" not in prices and "BNSOLSOL" in cross_prices and prices.get("SOL", 0.0) > 0:
+                prices["BNSOL"] = cross_prices["BNSOLSOL"] * prices["SOL"]
+                price_sources["BNSOL"] = "BNSOL/SOL交叉換算"
     except Exception:
         for coin, p_val in fb.items():
             coin_upper = str(coin).upper()
             if coin_upper not in prices:
                 prices[coin_upper] = float(p_val)
                 price_sources[coin_upper] = "備援預設值"
-    return prices, price_sources
+        # 離線備援：若未單獨設定 WBETH 價格，暫以 ETH 備援價保守估算（1:1 下限）並明確標示來源
+        if "WBETH" not in prices and prices.get("ETH", 0.0) > 0:
+            prices["WBETH"] = prices["ETH"]
+            price_sources["WBETH"] = "備援ETH保守估值(1:1)"
+    return prices, price_sources, cross_prices
 
 
 def binance_signed_get(path, params=None, api_key="", api_secret="", base_url="https://api.binance.com"):
@@ -651,9 +698,10 @@ def fetch_single_account_snapshot(account_name, api_key, api_secret, known_coins
     2. 資金帳戶（Funding）
     3. 賺幣活期（Simple Earn Flexible）與賺幣定期（Simple Earn Locked）
     4. 鏈上收益／DeFi 質押（On-Chain Yields / Staking）
+    4.8 ETH 質押資訊（/sapi/v2/eth-staking/account、rateHistory、redemptionHistory、quota；僅供匯率與在途監控，不重複加總 WBETH 餘額）
     5. 進行中雙幣投資 ＆ 雙幣投資 RFQ（Dual Investment & RFQ）
     6. 進行中折扣購買（Discount Buy / Accumulator）
-    7. 槓桿帳戶淨資產（Cross Margin & Isolated Margin Net Equity，自動扣除借入本金與應計利息）
+    7. 槓桿帳戶淨資產（Cross Margin & Isolated Margin Net Equity）
     8. 合約帳戶（U本位 & 幣本位 Futures）與歐式期權（Options）
     """
     known = set(known_coins or set()) | STABLECOINS
@@ -664,6 +712,25 @@ def fetch_single_account_snapshot(account_name, api_key, api_secret, known_coins
     futures_wallet = defaultdict(lambda: {"balance": 0.0, "unrealized_pnl": 0.0})
     options_wallet = defaultdict(lambda: {"equity": 0.0, "unrealized_pnl": 0.0})
     margin_debt = defaultdict(float)
+    eth_staking_info = {
+        "account_api_ok": False,
+        "rate_api_ok": False,
+        "redemption_api_ok": False,
+        "holding_in_eth": 0.0,
+        "wbeth_amount": 0.0,
+        "beth_amount": 0.0,
+        "thirty_days_profit_in_eth": 0.0,
+        "profit_from_wbeth": 0.0,
+        "profit_from_beth": 0.0,
+        "account_ratio": 0.0,
+        "rate_history_ratio": 0.0,
+        "staking_apr_pct": None,
+        "redeem_period_days": None,
+        "left_redeem_quota": None,
+        "pending_wbeth_qty": 0.0,
+        "pending_eth_qty": 0.0,
+        "pending_redemptions": [],
+    }
 
     # 1. 現貨帳戶
     acct = binance_signed_get("/api/v3/account", {}, api_key, api_secret)
@@ -777,7 +844,110 @@ def fetch_single_account_snapshot(account_name, api_key, api_secret, known_coins
         except Exception:
             pass
 
-    # 5. 進行中雙幣投資 ＆ 雙幣投資 RFQ（purchaseStatus 為 PURCHASE_SUCCESS 等未結算狀態）
+    # 4.8 ETH 質押資訊（WBETH 官方兌換率、30日收益、在途贖回紀錄、個人每日贖回額度）
+    # 注意：WBETH 已存在於現貨／賺幣帳戶中，這裡絕不加進 snap，避免重複計算
+    try:
+        st_acct = binance_signed_get("/sapi/v2/eth-staking/account", {}, api_key, api_secret)
+        holdings_obj = st_acct.get("holdings") or {}
+        profit_obj = st_acct.get("profit") or {}
+        h_eth = float(st_acct.get("holdingInETH") or 0.0)
+        w_amt = float(holdings_obj.get("wbethAmount") or 0.0)
+        b_amt = float(holdings_obj.get("bethAmount") or 0.0)
+        eth_staking_info["account_api_ok"] = True
+        eth_staking_info["holding_in_eth"] = h_eth
+        eth_staking_info["wbeth_amount"] = w_amt
+        eth_staking_info["beth_amount"] = b_amt
+        eth_staking_info["thirty_days_profit_in_eth"] = float(st_acct.get("thirtyDaysProfitInETH") or 0.0)
+        eth_staking_info["profit_from_wbeth"] = float(profit_obj.get("amountFromWBETH") or 0.0)
+        eth_staking_info["profit_from_beth"] = float(profit_obj.get("amountFromBETH") or 0.0)
+        # 僅在未同時持有 BETH 時，才能直接用 holdingInETH / wbethAmount 推回純 WBETH 兌換率
+        if w_amt > 1e-12 and b_amt <= 1e-12 and h_eth > 0:
+            eth_staking_info["account_ratio"] = h_eth / w_amt
+    except Exception:
+        pass
+
+    try:
+        rate_res = binance_signed_get(
+            "/sapi/v1/eth-staking/eth/history/rateHistory",
+            {"current": 1, "size": 10},
+            api_key,
+            api_secret,
+        )
+        r_rows = rate_res.get("rows") or []
+        if r_rows:
+            latest_row = max(r_rows, key=lambda x: int(x.get("time") or 0))
+            ex_rate = float(latest_row.get("exchangeRate") or 0.0)
+            apr_raw = latest_row.get("annualPercentageRate")
+            if ex_rate > 0:
+                eth_staking_info["rate_api_ok"] = True
+                eth_staking_info["rate_history_ratio"] = ex_rate
+            if apr_raw is not None:
+                try:
+                    eth_staking_info["staking_apr_pct"] = float(apr_raw) * 100.0
+                except (TypeError, ValueError):
+                    pass
+    except Exception:
+        pass
+
+    try:
+        quota_res = binance_signed_get("/sapi/v1/eth-staking/eth/quota", {}, api_key, api_secret)
+        rp = quota_res.get("redeemPeriod")
+        if rp is not None:
+            eth_staking_info["redeem_period_days"] = int(float(rp))
+        lq = quota_res.get("leftRedemptionPersonalQuota")
+        if lq is not None:
+            eth_staking_info["left_redeem_quota"] = float(lq)
+    except Exception:
+        pass
+
+    try:
+        red_res = binance_signed_get(
+            "/sapi/v1/eth-staking/eth/history/redemptionHistory",
+            {"current": 1, "size": 100},
+            api_key,
+            api_secret,
+        )
+        red_rows = red_res.get("rows") or []
+        eth_staking_info["redemption_api_ok"] = True
+        for row in red_rows:
+            r_status = str(row.get("status") or "").upper()
+            if r_status != "PENDING":
+                continue
+            r_asset = str(row.get("asset") or "").upper()
+            r_amt = float(row.get("amount") or 0.0)
+            d_asset = str(row.get("distributeAsset") or "").upper()
+            d_amt = float(row.get("distributeAmount") or 0.0)
+            conv_ratio = float(row.get("conversionRatio") or 0.0)
+            r_time = ts_ms_to_local_str(row.get("time"))
+
+            wb_q, eth_q = 0.0, 0.0
+            if r_asset == "WBETH":
+                wb_q = r_amt
+                eth_q = d_amt if d_amt > 0 else (r_amt * conv_ratio if conv_ratio > 0 else 0.0)
+            elif r_asset == "BETH":
+                eth_q = d_amt if d_amt > 0 else r_amt
+            elif r_asset == "ETH" and d_asset == "WBETH":
+                eth_q = r_amt
+                wb_q = d_amt if d_amt > 0 else (r_amt / conv_ratio if conv_ratio > 0 else 0.0)
+            elif r_asset == "ETH":
+                eth_q = r_amt
+
+            if wb_q > 1e-12 or eth_q > 1e-12:
+                eth_staking_info["pending_wbeth_qty"] += wb_q
+                eth_staking_info["pending_eth_qty"] += eth_q
+                eth_staking_info["pending_redemptions"].append({
+                    "account": account_name,
+                    "time": r_time,
+                    "asset": r_asset or "WBETH",
+                    "wbeth_qty": wb_q,
+                    "eth_qty": eth_q,
+                    "conversion_ratio": conv_ratio,
+                    "status": r_status,
+                })
+    except Exception:
+        pass
+
+    # 5. 進行中雙幣投資 ＆ 雙幣投資 RFQ
     dci_api_ok = False
     dci_err_msg = ""
     try:
@@ -990,16 +1160,36 @@ def fetch_single_account_snapshot(account_name, api_key, api_secret, known_coins
         "futures_api_ok": futures_api_ok,
         "options_wallet": dict(options_wallet),
         "options_api_ok": options_api_ok,
+        "eth_staking_info": eth_staking_info,
     }
 
 
 def fetch_all_binance_accounts(accounts, known_coins=None, bot_extra_holdings=None):
     """
-    彙總所有已設定的幣安帳戶（主帳戶 + 子帳戶）與交易機器人補充持倉。
+    彙總所有已設定的幣安帳戶（主帳戶 + 子帳戶）、ETH 質押資訊與交易機器人補充持倉。
     """
+    empty_eth_staking = {
+        "account_api_ok": False,
+        "rate_api_ok": False,
+        "redemption_api_ok": False,
+        "holding_in_eth": 0.0,
+        "wbeth_amount": 0.0,
+        "beth_amount": 0.0,
+        "thirty_days_profit_in_eth": 0.0,
+        "profit_from_wbeth": 0.0,
+        "profit_from_beth": 0.0,
+        "ratio": 0.0,
+        "ratio_source": "",
+        "staking_apr_pct": None,
+        "redeem_period_days": None,
+        "left_redeem_quota": None,
+        "pending_wbeth_qty": 0.0,
+        "pending_eth_qty": 0.0,
+        "pending_redemptions": [],
+    }
     if not accounts:
         print("[提示] 未設定有效的 BINANCE_API_KEY / BINANCE_API_SECRET，已改用純 CSV 計算。")
-        return None, None, [], [], False, False, {}, False, {}, False, {}
+        return None, None, [], [], False, False, {}, False, {}, False, {}, empty_eth_staking
 
     agg_snap = defaultdict(float)
     agg_open_dual = defaultdict(float)
@@ -1008,6 +1198,10 @@ def fetch_all_binance_accounts(accounts, known_coins=None, bot_extra_holdings=No
     agg_futures_wallet = defaultdict(lambda: {"balance": 0.0, "unrealized_pnl": 0.0})
     agg_options_wallet = defaultdict(lambda: {"equity": 0.0, "unrealized_pnl": 0.0})
     agg_margin_debt = defaultdict(float)
+    agg_eth_staking = dict(empty_eth_staking)
+    agg_eth_staking["pending_redemptions"] = []
+    best_account_ratio = 0.0
+    best_rate_ratio = 0.0
 
     success_accounts = 0
     any_dci_ok = False
@@ -1053,12 +1247,46 @@ def fetch_all_binance_accounts(accounts, known_coins=None, bot_extra_holdings=No
                 agg_options_wallet[c]["unrealized_pnl"] += odata["unrealized_pnl"]
             for c, dval in res.get("margin_debt", {}).items():
                 agg_margin_debt[c] += dval
+
+            st = res.get("eth_staking_info") or {}
+            if st.get("account_api_ok"):
+                agg_eth_staking["account_api_ok"] = True
+                agg_eth_staking["holding_in_eth"] += st.get("holding_in_eth", 0.0)
+                agg_eth_staking["wbeth_amount"] += st.get("wbeth_amount", 0.0)
+                agg_eth_staking["beth_amount"] += st.get("beth_amount", 0.0)
+                agg_eth_staking["thirty_days_profit_in_eth"] += st.get("thirty_days_profit_in_eth", 0.0)
+                agg_eth_staking["profit_from_wbeth"] += st.get("profit_from_wbeth", 0.0)
+                agg_eth_staking["profit_from_beth"] += st.get("profit_from_beth", 0.0)
+                if st.get("account_ratio", 0.0) > 0 and best_account_ratio <= 0:
+                    best_account_ratio = st["account_ratio"]
+            if st.get("rate_api_ok"):
+                agg_eth_staking["rate_api_ok"] = True
+                if st.get("rate_history_ratio", 0.0) > 0:
+                    best_rate_ratio = st["rate_history_ratio"]
+                if st.get("staking_apr_pct") is not None:
+                    agg_eth_staking["staking_apr_pct"] = st["staking_apr_pct"]
+            if st.get("redeem_period_days") is not None:
+                agg_eth_staking["redeem_period_days"] = st["redeem_period_days"]
+            if st.get("left_redeem_quota") is not None:
+                agg_eth_staking["left_redeem_quota"] = st["left_redeem_quota"]
+            if st.get("redemption_api_ok"):
+                agg_eth_staking["redemption_api_ok"] = True
+                agg_eth_staking["pending_wbeth_qty"] += st.get("pending_wbeth_qty", 0.0)
+                agg_eth_staking["pending_eth_qty"] += st.get("pending_eth_qty", 0.0)
+                agg_eth_staking["pending_redemptions"].extend(st.get("pending_redemptions", []))
         except Exception as exc:
             print(f"[警告] 讀取「{name}」API 失敗（{exc}）")
 
     if success_accounts == 0:
         print("[提示] 所有幣安 API 帳戶讀取皆未成功，已自動改用純 CSV 計算。")
-        return None, None, [], [], False, False, {}, False, {}, False, {}
+        return None, None, [], [], False, False, {}, False, {}, False, {}, empty_eth_staking
+
+    if best_rate_ratio > 0:
+        agg_eth_staking["ratio"] = best_rate_ratio
+        agg_eth_staking["ratio_source"] = "API rateHistory 官方匯率"
+    elif best_account_ratio > 0:
+        agg_eth_staking["ratio"] = best_account_ratio
+        agg_eth_staking["ratio_source"] = "API eth-staking/account 推算"
 
     if bot_extra_holdings:
         for c, extra_amt in bot_extra_holdings.items():
@@ -1071,6 +1299,8 @@ def fetch_all_binance_accounts(accounts, known_coins=None, bot_extra_holdings=No
         extra_parts.append(f"鏈上收益 {total_onchain} 筆")
     if total_margin > 0:
         extra_parts.append(f"槓桿淨倉 {total_margin} 項")
+    if agg_eth_staking["pending_redemptions"]:
+        extra_parts.append(f"ETH質押贖回在途 {len(agg_eth_staking['pending_redemptions'])} 筆")
     if bot_extra_holdings:
         extra_parts.append(f"策略補充 {len(bot_extra_holdings)} 幣")
     extra_suffix = ("、" + "、".join(extra_parts)) if extra_parts else ""
@@ -1091,6 +1321,7 @@ def fetch_all_binance_accounts(accounts, known_coins=None, bot_extra_holdings=No
         dict(agg_options_wallet),
         any_options_ok,
         dict(agg_margin_debt),
+        agg_eth_staking,
     )
 
 
@@ -1282,6 +1513,85 @@ def pair_convert_and_dust_rows(convert_rows, max_gap_seconds=3):
     return paired_groups
 
 
+def settle_staking_redeem_in(lots, in_q, est_ratio=1.0):
+    """
+    依 FIFO 批次清單結算跨日質押贖回到帳（WBETH -> ETH / BNSOL -> SOL）。
+    避免多筆贖回混算時，第一批的質押收益吃掉第二批的本金與成本，並支援單批分批入帳。
+    回傳：(settled_prin_qty, settled_int_qty, settled_cost_usd, unmatched_excess_qty)
+    """
+    if in_q <= 1e-12 or not lots:
+        return 0.0, 0.0, 0.0, max(0.0, in_q)
+
+    eff_ratio = est_ratio if (est_ratio and est_ratio > 0.5) else 1.0
+    max_ratio = max(1.35, eff_ratio * 1.08)
+
+    total_prin = 0.0
+    total_int = 0.0
+    total_cost = 0.0
+    rem_eth = in_q
+
+    while rem_eth > 1e-12 and lots:
+        lot = lots[0]
+        tok_q = lot["token_qty"]
+        if tok_q <= 1e-12:
+            lots.pop(0)
+            continue
+
+        expected_eth = tok_q * max(1.0, eff_ratio)
+        # 情況 1：到帳數量落在該批次合理整批贖回區間（允許歷史較低匯率至當前匯率 +3%）
+        if tok_q * 0.95 <= rem_eth <= expected_eth * 1.03:
+            c_tot = tok_q
+            c_purch = lot["purchased_qty"]
+            c_rew = lot["rewards_qty"]
+            c_cost = lot["cost"]
+            eth_used = rem_eth
+            lots.pop(0)
+            rem_eth = 0.0
+        # 情況 2：部分到帳（小於該批次 95%）-> 依比例拆出
+        elif rem_eth < tok_q * 0.95:
+            frac = min(1.0, rem_eth / expected_eth) if expected_eth > 1e-12 else 1.0
+            c_tot = tok_q * frac
+            c_purch = lot["purchased_qty"] * frac
+            c_rew = lot["rewards_qty"] * frac
+            c_cost = lot["cost"] * frac
+            eth_used = rem_eth
+            lot["token_qty"] = max(0.0, tok_q - c_tot)
+            lot["purchased_qty"] = max(0.0, lot["purchased_qty"] - c_purch)
+            lot["rewards_qty"] = max(0.0, lot["rewards_qty"] - c_rew)
+            lot["cost"] = max(0.0, lot["cost"] - c_cost)
+            rem_eth = 0.0
+            if lot["token_qty"] <= 1e-12:
+                lots.pop(0)
+        # 情況 3：到帳大於單批預期（可能多批同日合併入帳，或只有單批但歷史異常）
+        else:
+            c_tot = tok_q
+            c_purch = lot["purchased_qty"]
+            c_rew = lot["rewards_qty"]
+            c_cost = lot["cost"]
+            if len(lots) == 1:
+                eth_used = min(rem_eth, tok_q * max_ratio)
+            else:
+                eth_used = min(rem_eth, expected_eth)
+            lots.pop(0)
+            rem_eth = max(0.0, rem_eth - eth_used)
+
+        extra_yield = max(0.0, eth_used - c_tot)
+        base_share = eth_used - extra_yield
+        if c_tot > 1e-12 and (c_purch + c_rew) > 1e-12:
+            denom = c_purch + c_rew
+            base_purch = base_share * (c_purch / denom)
+            base_rew = base_share * (c_rew / denom)
+        else:
+            base_purch = base_share
+            base_rew = 0.0
+
+        total_prin += base_purch
+        total_int += base_rew + extra_yield
+        total_cost += c_cost
+
+    return total_prin, total_int, total_cost, rem_eth
+
+
 def build_earn_progress_line(
     label,
     completed_dates,
@@ -1370,9 +1680,10 @@ def export_csv_reports(
     futures_rows=None,
     options_rows=None,
     open_earn_rows=None,
+    wbeth_eval_rows=None,
 ):
     """
-    將全幣種損益統計摘要、逐筆交易明細、合約、期權與進行中進階理財明細匯出至 export 資料夾。
+    將全幣種損益統計摘要、逐筆交易明細、合約、期權、進行中進階理財與 ETH/WBETH 質押評估匯出至 export 資料夾。
     """
     os.makedirs(export_dir, exist_ok=True)
     summary_path = os.path.join(export_dir, "全幣種損益統計摘要.csv")
@@ -1380,6 +1691,7 @@ def export_csv_reports(
     futures_path = os.path.join(export_dir, "合約帳戶損益統計.csv")
     options_path = os.path.join(export_dir, "期權帳戶損益統計.csv")
     open_earn_path = os.path.join(export_dir, "進行中進階理財明細.csv")
+    wbeth_eval_path = os.path.join(export_dir, "ETH_WBETH質押評估.csv")
 
     summary_fields = [
         "Coin",
@@ -1470,6 +1782,19 @@ def export_csv_reports(
             writer.writerows(open_earn_rows)
         exported.append(open_earn_path)
 
+    if wbeth_eval_rows:
+        wbeth_fields = [
+            "Metric",
+            "Value",
+            "Unit",
+            "Note",
+        ]
+        with open(wbeth_eval_path, mode="w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=wbeth_fields)
+            writer.writeheader()
+            writer.writerows(wbeth_eval_rows)
+        exported.append(wbeth_eval_path)
+
     return exported
 
 
@@ -1497,7 +1822,7 @@ def main():
     extra_scan_note = f" | 鏈上收益 {len(onchain_files)} 檔" if onchain_files else ""
     print(f"[自動掃描 ./{IMPORT_FOLDER}] 交易流水 {len(tx_files)} 檔 | 雙幣投資 {len(dual_files)} 檔 | 折扣購買 {len(discount_files)} 檔{extra_scan_note}")
 
-    prices, price_sources = fetch_prices(fallback_prices=fallback_prices)
+    prices, price_sources, cross_prices = fetch_prices(fallback_prices=fallback_prices)
     tx_rows, raw_tx_count = load_tx_rows(tx_files)
     if raw_tx_count > 0:
         dup_tx_removed = raw_tx_count - len(tx_rows)
@@ -1515,6 +1840,25 @@ def main():
     futures_wallet_api = {}
     options_wallet_api = {}
     margin_debt_api = {}
+    eth_staking_info = {
+        "account_api_ok": False,
+        "rate_api_ok": False,
+        "redemption_api_ok": False,
+        "holding_in_eth": 0.0,
+        "wbeth_amount": 0.0,
+        "beth_amount": 0.0,
+        "thirty_days_profit_in_eth": 0.0,
+        "profit_from_wbeth": 0.0,
+        "profit_from_beth": 0.0,
+        "ratio": 0.0,
+        "ratio_source": "",
+        "staking_apr_pct": None,
+        "redeem_period_days": None,
+        "left_redeem_quota": None,
+        "pending_wbeth_qty": 0.0,
+        "pending_eth_qty": 0.0,
+        "pending_redemptions": [],
+    }
     api_connected = False
     dci_api_ok = False
     acc_api_ok = False
@@ -1535,6 +1879,7 @@ def main():
             options_wallet_api,
             options_api_ok,
             margin_debt_api,
+            eth_staking_info,
         ) = fetch_all_binance_accounts(
             resolved_accounts,
             known_coins=known_coins,
@@ -1544,6 +1889,17 @@ def main():
             api_connected = True
             wallet_snapshot = api_snap
             open_dual_holdings = dict(api_dual or {})
+
+    # 決定 WBETH:ETH 與 BNSOL:SOL 參考兌換率（優先官方 API，其次現貨公開盤口）
+    wbeth_ratio = eth_staking_info.get("ratio", 0.0)
+    wbeth_ratio_src = eth_staking_info.get("ratio_source", "")
+    if wbeth_ratio <= 0 and cross_prices.get("WBETHETH", 0.0) > 0:
+        wbeth_ratio = cross_prices["WBETHETH"]
+        wbeth_ratio_src = "現貨 WBETH/ETH 盤口價（無官方API備援）"
+    staking_ratio_by_underlying = {
+        "ETH": wbeth_ratio if wbeth_ratio > 0 else 1.0,
+        "SOL": cross_prices.get("BNSOLSOL", 1.0),
+    }
 
     if not tx_files and not dual_files and not discount_files and not onchain_files and not api_connected:
         print_onboarding_guide()
@@ -1584,22 +1940,27 @@ def main():
         c, q = total_cost(coin), total_qty(coin)
         return (c / q) if (c >= 0.01 and q > 1e-12) else 0.0
 
-    def consume_liquid(coin, qty):
+    def consume_liquid_detail(coin, qty):
         if qty <= 0 or coin in STABLECOINS:
-            return 0.0, 0.0, 0.0
+            return 0.0, 0.0, 0.0, 0.0
         avail = liquid_qty[coin]
         take = min(qty, max(0.0, avail))
         if take <= 1e-12:
-            return 0.0, 0.0, 0.0
+            return 0.0, 0.0, 0.0, 0.0
         tot_before = avail + locked_qty[coin]
         ratio = take / avail
         taken_p = purchased_qty[coin] * ratio
         taken_c = cost_basis_usd[coin] * ratio
+        taken_r = (rewards_qty[coin] * (take / tot_before)) if (tot_before > 1e-12 and rewards_qty[coin] > 0) else 0.0
         liquid_qty[coin] = max(0.0, avail - take)
         purchased_qty[coin] = max(0.0, purchased_qty[coin] - taken_p)
         cost_basis_usd[coin] = max(0.0, cost_basis_usd[coin] - taken_c)
-        if tot_before > 1e-12 and rewards_qty[coin] > 0:
-            rewards_qty[coin] = max(0.0, rewards_qty[coin] * (1.0 - (take / tot_before)))
+        if taken_r > 0:
+            rewards_qty[coin] = max(0.0, rewards_qty[coin] - taken_r)
+        return take, taken_p, taken_r, taken_c
+
+    def consume_liquid(coin, qty):
+        take, taken_p, _, taken_c = consume_liquid_detail(coin, qty)
         return take, taken_p, taken_c
 
     def fee_map_to_usd(fees):
@@ -1792,7 +2153,6 @@ def main():
             continue
 
         if settle_coin == sub_coin:
-            # 未達標成交：退回原申購幣種（本金 + 利息）
             if settle_coin not in STABLECOINS:
                 prin_qty = min(sub_amt, settle_amt)
                 int_qty = max(0.0, settle_amt - prin_qty)
@@ -1808,7 +2168,6 @@ def main():
                         "remark": f"Sub {sub_dt} | Unexercised yield (target {target_p})",
                     })
         else:
-            # 達標成交：已轉換為另一幣種
             if order_type == "Buy Low" and sub_coin in STABLECOINS and settle_coin not in STABLECOINS:
                 prin_qty = (sub_amt / target_p) if target_p > 0 else settle_amt
                 prin_qty = min(prin_qty, settle_amt)
@@ -1834,7 +2193,6 @@ def main():
                     "remark": f"Sub {sub_dt} | {sub_amt} {sub_coin} @ target {target_p} -> {settle_amt:.4f} {settle_coin}",
                 })
             else:
-                # 幣本位雙幣交易對成交（如 ETH/BTC）：走 SWAP 繼承原始買入成本
                 events.append({
                     "time": settle_dt,
                     "kind": "SWAP",
@@ -1946,7 +2304,7 @@ def main():
     if raw_disc_settled > len(seen_disc):
         print(f"[折扣購買去重] 原始已結算 {raw_disc_settled} 筆 -> 去重後 {len(seen_disc)} 筆（剔除 {raw_disc_settled - len(seen_disc)} 筆重複）")
 
-    # 鏈上收益（链上赚币）獨立 CSV 解析（僅當未匯入交易流水時作為補充利息來源，避免與流水重複計息）
+    # 鏈上收益（链上赚币）獨立 CSV 解析（僅當未匯入交易流水時作為補充利息來源）
     if onchain_files and not tx_rows:
         seen_onchain = set()
         for path in onchain_files:
@@ -1978,7 +2336,6 @@ def main():
                                 "remark": "On-Chain Yields Reward",
                             })
 
-    # 自動補回 API 進行中理財訂單的申購日期
     if api_dual_orders or api_discount_orders:
         resolve_open_order_sub_dates(
             api_dual_orders,
@@ -1998,7 +2355,6 @@ def main():
                 if api_connected and isinstance(wallet_snapshot, dict):
                     wallet_snapshot[c] = wallet_snapshot.get(c, 0.0) + d_amt
 
-    # 印出資料涵蓋進度與下次補檔建議起始日
     today_str = now_local_str[:10]
     if tx_rows:
         min_tx_dt = tx_rows[0]["time"][:10]
@@ -2034,20 +2390,41 @@ def main():
     if disc_progress:
         print(disc_progress)
 
-    # 交易流水解析引擎（僅過濾已匯入獨立理財報表日期範圍內的雙幣投資／折扣購買流水，避免超出日期區間的訂單被誤砍）
+    # 交易流水過濾：同時檢查 dual_min_dt <= t <= dual_max_dt 與 disc_min_dt <= t <= disc_max_dt，避免漏掉早期獨立報表區間外的紀錄
+    dual_min_dt = min(dual_completed_dates) if dual_completed_dates else ""
     dual_max_dt = max(dual_completed_dates) if dual_completed_dates else ""
+    disc_min_dt = min(disc_completed_dates) if disc_completed_dates else ""
     disc_max_dt = max(disc_completed_dates) if disc_completed_dates else ""
 
     non_struct_rows = []
+    dual_earlier_tx_count = 0
+    disc_earlier_tx_count = 0
     for r in tx_rows:
         op_low = r["op"].lower()
         if "双币" in op_low or "dual" in op_low:
-            if dual_max_dt and r["time"] <= dual_max_dt:
-                continue
+            if dual_min_dt and dual_max_dt:
+                if dual_min_dt <= r["time"] <= dual_max_dt:
+                    continue
+                if r["time"] < dual_min_dt:
+                    dual_earlier_tx_count += 1
         elif re.search(r"折价|折扣|discount", op_low):
-            if disc_max_dt and r["time"] <= disc_max_dt:
-                continue
+            if disc_min_dt and disc_max_dt:
+                if disc_min_dt <= r["time"] <= disc_max_dt:
+                    continue
+                if r["time"] < disc_min_dt:
+                    disc_earlier_tx_count += 1
         non_struct_rows.append(r)
+
+    if dual_earlier_tx_count > 0:
+        print(
+            f"[雙幣區間提醒] 交易流水中有 {dual_earlier_tx_count} 筆雙幣投資紀錄早於雙幣 CSV 最早日期（{dual_min_dt[:10]}），"
+            "已保留不跳過，建議確認是否漏下載早期雙幣投資 CSV。"
+        )
+    if disc_earlier_tx_count > 0:
+        print(
+            f"[折扣區間提醒] 交易流水中有 {disc_earlier_tx_count} 筆折扣購買紀錄早於折扣 CSV 最早日期（{disc_min_dt[:10]}），"
+            "已保留不跳過，建議確認是否漏下載早期折扣購買 CSV。"
+        )
 
     convert_rows = [r for r in non_struct_rows if r["op"].strip().lower() in CONVERT_AND_DUST_OPS]
     regular_rows = [r for r in non_struct_rows if r["op"].strip().lower() not in CONVERT_AND_DUST_OPS]
@@ -2057,7 +2434,6 @@ def main():
         acc_cat, op, coin, chg = r["acc_cat"], r["op"], r["coin"], r["change"]
         op_low = op.strip().lower()
 
-        # 1. 合約帳戶（U本位 & 幣本位 Futures）
         if acc_cat == "FUTURES" or contains_kw(op, FUTURES_KEYWORDS):
             if contains_kw(op, SKIP_PRINCIPAL_KEYWORDS):
                 continue
@@ -2070,27 +2446,22 @@ def main():
                 futures_breakdown[coin]["realized_pnl"] += chg
             continue
 
-        # 2. 歐式期權帳戶（Options）
         if acc_cat == "OPTIONS" or contains_kw(op, OPTIONS_KEYWORDS):
             if contains_kw(op, SKIP_PRINCIPAL_KEYWORDS):
                 continue
             options_pnl[coin] += chg
             continue
 
-        # 3. 質押借幣與槓桿借還本金排除
         if contains_kw(op, IGNORE_LOAN_KEYWORDS):
             continue
 
-        # 4. 現貨、網格、馬丁格爾、定投、鏈上質押憑證（ETH <-> WBETH / SOL <-> BNSOL）合併
         if op_low in TRADE_LEG_OPS:
             grouped_tx[(r["time"], acc_cat, "SPOT_OR_STRATEGY_TRADE", r["remark"])].append(r)
         elif "定投" in op_low or "auto-invest" in op_low:
-            # 定投常由现货/资金扣款並直接申購至理财，跨帳戶合併以免漏算買入成本
             grouped_tx[(r["time"], "AUTO_INVEST", "AUTO_INVEST", r["remark"])].append(r)
         else:
             grouped_tx[(r["time"], acc_cat, op, r["remark"])].append(r)
 
-    # 合併跨 1~2 秒撮合的現貨／網格／定投單邊買賣雙腿（例如 :00 扣 USDT、:01 入 ETH）
     trade_bucket_keys = sorted(
         [k for k in grouped_tx.keys() if k[2] in ("SPOT_OR_STRATEGY_TRADE", "AUTO_INVEST")],
         key=lambda k: k[0],
@@ -2124,12 +2495,11 @@ def main():
                 merged_into[k2] = k1
                 break
 
-    # 閃兌（Binance Convert）與小額資產兌換 BNB（Small Assets Exchange BNB）允許 ±3 秒跨列配對
     for t_str, acc_cat, op, rem, grp in pair_convert_and_dust_rows(convert_rows):
         grouped_tx[(t_str, acc_cat, op, rem)].extend(grp)
 
     unclassified_inflows = []
-    staking_token_underlying = {"WBETH": "ETH", "BNSOL": "SOL"}
+    staking_redeem_unmatched_in = []
 
     for (t_str, _, op, remark), grp in grouped_tx.items():
         op_low = op.strip().lower()
@@ -2142,7 +2512,6 @@ def main():
             else:
                 net_chg[r["coin"]] += r["change"]
 
-        # 若手續費直接從買入幣種內扣（如網格買入 ETH 扣 ETH 手續費），直接折減實拿數量
         for fc, fqty in list(fee_by_coin.items()):
             if net_chg.get(fc, 0.0) > fqty:
                 net_chg[fc] -= fqty
@@ -2152,29 +2521,41 @@ def main():
         inflows = {c: v for c, v in net_chg.items() if v > 1e-12}
         rem_fees = {c: q for c, q in fee_by_coin.items() if q > 1e-12}
 
-        # 判斷是否為內部劃轉／賺幣申贖／跨日質押贖回
+        # Bug 1 修正：使用 EXPLICIT_REWARD_KEYWORDS，避免「赚币活期赎回」/「理财赎回」被模糊字詞壓過
         is_launchpool_principal = (op_low == "launchpool subscription/redemption")
         is_skip_op = (
             is_launchpool_principal
-            or (contains_kw(op, SKIP_PRINCIPAL_KEYWORDS) and not contains_kw(op, REWARD_KEYWORDS))
+            or (contains_kw(op, SKIP_PRINCIPAL_KEYWORDS) and not contains_kw(op, EXPLICIT_REWARD_KEYWORDS))
         )
         if is_skip_op:
             distinct_out = set(outflows.keys())
             distinct_in = set(inflows.keys())
-            # 1. 同秒異幣質押互換（如 ETH -> WBETH / SOL -> BNSOL）：放行交由下方 SWAP 繼承成本
+            is_st_redeem = is_staking_redeem_operation(op, remark)
+
+            # 1. 同秒異幣質押互換（如 ETH <-> WBETH / SOL <-> BNSOL）：放行交由下方 SWAP 繼承成本與利息比例
             if distinct_out and distinct_in and distinct_out != distinct_in:
                 pass
-            # 2. 跨日質押贖回扣款（申請贖回 WBETH / BNSOL，數日後才入帳 ETH / SOL）
-            elif not inflows and distinct_out and distinct_out.issubset(staking_token_underlying.keys()):
+            # Bug 2 修正：必須同時符合「贖回字樣」與「質押作業」，避免劃轉／活期申購誤抽 WBETH 成本
+            elif (
+                not inflows
+                and is_st_redeem
+                and distinct_out
+                and distinct_out.issubset(STAKING_TOKEN_UNDERLYING.keys())
+            ):
                 for out_c, out_q in outflows.items():
                     events.append({
                         "time": t_str, "kind": "STAKING_REDEEM_OUT", "src": op,
-                        "coin": out_c, "underlying": staking_token_underlying[out_c],
+                        "coin": out_c, "underlying": STAKING_TOKEN_UNDERLYING[out_c],
                         "qty": out_q, "remark": remark or f"Redeem {out_c}",
                     })
                 continue
-            # 3. 跨日質押贖回到帳（ETH / SOL 贖回入帳，若有待贖回的 WBETH / BNSOL 則繼承成本；否則視為一般活期贖回略過）
-            elif not outflows and ("赎回" in op_low or "redemption" in op_low) and distinct_in and distinct_in.issubset(set(staking_token_underlying.values())):
+            # Bug 3 修正：必須同時符合「贖回字樣」與「質押作業」，避免活期 ETH 贖回提前搶走待贖回成本
+            elif (
+                not outflows
+                and is_st_redeem
+                and distinct_in
+                and distinct_in.issubset(set(STAKING_TOKEN_UNDERLYING.values()))
+            ):
                 for in_c, in_q in inflows.items():
                     events.append({
                         "time": t_str, "kind": "STAKING_REDEEM_IN", "src": op,
@@ -2269,33 +2650,39 @@ def main():
                         "remark": remark or "Withdraw / Pay / Spend"
                     })
 
-    # 嚴格依時間順序重播（BUY -> STAKING_REDEEM / SWAP -> SELL / RECLAIM），確保幣幣交換、質押贖回與小額兌換能繼承歷史成本
+    # 嚴格依時間與優先序重播：BUY(0) -> STAKING_REDEEM_OUT/SWAP(1) -> STAKING_REDEEM_IN(2) -> SELL/RECLAIM(3)
     kind_order = {
         "BUY": 0, "BUY_WITH_STABLE": 0,
-        "STAKING_REDEEM_OUT": 1, "STAKING_REDEEM_IN": 1, "SWAP": 1,
-        "SELL": 2, "SELL_FOR_STABLE": 2, "RECLAIM": 2,
+        "STAKING_REDEEM_OUT": 1, "SWAP": 1,
+        "STAKING_REDEEM_IN": 2,
+        "SELL": 3, "SELL_FOR_STABLE": 3, "RECLAIM": 3,
     }
     events.sort(key=lambda x: (x["time"], kind_order.get(x["kind"], 9)))
-    staking_redeem_pool = defaultdict(lambda: {"qty": 0.0, "cost": 0.0})
+    staking_redeem_lots = defaultdict(list)
 
     for ev in events:
         k = ev["kind"]
         if k == "STAKING_REDEEM_OUT":
-            _, _, removed_cost = consume_liquid(ev["coin"], ev["qty"])
-            pool = staking_redeem_pool[ev["underlying"]]
-            pool["qty"] += ev["qty"]
-            pool["cost"] += removed_cost
+            taken_q, taken_p, taken_r, removed_cost = consume_liquid_detail(ev["coin"], ev["qty"])
+            if taken_q > 1e-12:
+                staking_redeem_lots[ev["underlying"]].append({
+                    "time": ev["time"],
+                    "token": ev["coin"],
+                    "token_qty": taken_q,
+                    "purchased_qty": taken_p,
+                    "rewards_qty": taken_r,
+                    "cost": removed_cost,
+                    "source": "CSV",
+                })
         elif k == "STAKING_REDEEM_IN":
-            pool = staking_redeem_pool[ev["coin"]]
-            in_q = ev["qty"]
-            if pool["qty"] > 1e-12:
-                take_p = min(in_q, pool["qty"])
-                ratio = take_p / pool["qty"]
-                inh_cost = pool["cost"] * ratio
-                yield_q = max(0.0, in_q - take_p) if in_q <= pool["qty"] * 1.3 else 0.0
-                pool["qty"] = max(0.0, pool["qty"] - take_p)
-                pool["cost"] = max(0.0, pool["cost"] - inh_cost)
-                add_buy(ev["time"], ev["src"], ev["coin"], take_p, yield_q, inh_cost, ev.get("remark", ""))
+            underlying = ev["coin"]
+            lots = staking_redeem_lots[underlying]
+            est_r = staking_ratio_by_underlying.get(underlying, 1.0)
+            s_prin, s_int, s_cost, rem_unmatched = settle_staking_redeem_in(lots, ev["qty"], est_ratio=est_r)
+            if (s_prin + s_int) > 1e-12:
+                add_buy(ev["time"], ev["src"], underlying, s_prin, s_int, s_cost, ev.get("remark", ""))
+            if rem_unmatched > 1e-8:
+                staking_redeem_unmatched_in.append((ev["time"], underlying, rem_unmatched, ev["src"]))
         elif k == "BUY":
             add_buy(
                 ev["time"], ev["src"], ev["coin"],
@@ -2332,13 +2719,26 @@ def main():
                 )
         elif k == "SWAP":
             total_transferred_usd = fee_map_to_usd(ev["fees"])
-            for out_c, out_q in ev["outflows"].items():
+            out_pairs = list(ev["outflows"].items())
+            in_pairs = list(ev["inflows"].items())
+            is_staking_pair_swap = (
+                len(out_pairs) == 1
+                and len(in_pairs) == 1
+                and (
+                    STAKING_TOKEN_UNDERLYING.get(out_pairs[0][0]) == in_pairs[0][0]
+                    or STAKING_UNDERLYING_TO_TOKEN.get(out_pairs[0][0]) == in_pairs[0][0]
+                )
+            )
+            inherited_rew_ratio = 0.0
+            for out_c, out_q in out_pairs:
                 if out_c in STABLECOINS:
                     total_transferred_usd += out_q
                 elif out_c in FIAT_CURRENCIES:
                     total_transferred_usd += out_q * prices.get(out_c, 0.0)
                 else:
-                    taken_q, _, val_usd = consume_liquid(out_c, out_q)
+                    taken_q, _, taken_r, val_usd = consume_liquid_detail(out_c, out_q)
+                    if is_staking_pair_swap and taken_q > 1e-12:
+                        inherited_rew_ratio = max(0.0, min(1.0, taken_r / taken_q))
                     if taken_q <= 1e-12 and prices.get(out_c, 0.0) > 0:
                         val_usd = out_q * prices[out_c]
                     total_transferred_usd += val_usd
@@ -2347,10 +2747,42 @@ def main():
             sum_est = sum(est_vals.values())
             for in_c, in_qty in inflows.items():
                 w = (est_vals[in_c] / sum_est) if (sum_est > 0 and len(inflows) > 1) else (1.0 / len(inflows))
+                if is_staking_pair_swap and inherited_rew_ratio > 0:
+                    in_int = in_qty * inherited_rew_ratio
+                    in_prin = max(0.0, in_qty - in_int)
+                else:
+                    in_prin = in_qty
+                    in_int = 0.0
                 add_buy(
                     ev["time"], ev["src"], in_c,
-                    in_qty, 0.0, total_transferred_usd * w, ev.get("remark", "")
+                    in_prin, in_int, total_transferred_usd * w, ev.get("remark", "")
                 )
+
+    # Bug 4 修正：在途贖回單保護 —— 若 CSV 尚未匯入最新 WBETH 贖回扣款，避免 API 校準將 WBETH 在途成本砍成 $0
+    if api_connected and eth_staking_info.get("redemption_api_ok"):
+        api_pending_wbeth = float(eth_staking_info.get("pending_wbeth_qty") or 0.0)
+        csv_pending_wbeth = sum(lot["token_qty"] for lot in staking_redeem_lots["ETH"] if lot.get("token") == "WBETH")
+        missing_wbeth_in_csv = max(0.0, api_pending_wbeth - csv_pending_wbeth)
+        if missing_wbeth_in_csv > 1e-10 and liquid_qty["WBETH"] > 1e-10:
+            snap_wbeth = float((wallet_snapshot or {}).get("WBETH", 0.0))
+            excess_csv_wbeth = max(0.0, liquid_qty["WBETH"] - snap_wbeth)
+            move_q = min(missing_wbeth_in_csv, excess_csv_wbeth)
+            if move_q > 1e-10:
+                taken_q, taken_p, taken_r, removed_cost = consume_liquid_detail("WBETH", move_q)
+                if taken_q > 1e-12:
+                    staking_redeem_lots["ETH"].append({
+                        "time": now_local_str,
+                        "token": "WBETH",
+                        "token_qty": taken_q,
+                        "purchased_qty": taken_p,
+                        "rewards_qty": taken_r,
+                        "cost": removed_cost,
+                        "source": "API_PENDING_SYNC",
+                    })
+                    print(
+                        f"[在途贖回保護] 偵測到 {taken_q:.8f} WBETH 贖回處理中且尚未出現在 CSV 流水，"
+                        f"已保留成本 ${removed_cost:,.2f} USD 於質押贖回在途池，避免被 API 餘額校準扣除。"
+                    )
 
     untracked_qty = defaultdict(float)
     if isinstance(wallet_snapshot, dict) and wallet_snapshot:
@@ -2481,6 +2913,135 @@ def main():
         print(f"  歷史賣出已實現盈虧 : {r_pnl:+,.2f} USD")
         print(f"  目前持倉未實現盈虧 : {u_pnl:+,.2f} USD")
 
+    # WBETH 價值計算、在途贖回監控 & ETH + WBETH 合併回本評估面板
+    wbeth_qty = total_qty("WBETH")
+    eth_qty = total_qty("ETH")
+    eth_pending_lots = staking_redeem_lots["ETH"]
+    pending_wbeth_in_pool = sum(lot["token_qty"] for lot in eth_pending_lots if lot.get("token") == "WBETH")
+    pending_cost_in_pool = sum(lot["cost"] for lot in eth_pending_lots)
+    pending_purch_in_pool = sum(lot["purchased_qty"] for lot in eth_pending_lots)
+    pending_eq_eth = 0.0
+    if eth_pending_lots:
+        api_pen_eth = float(eth_staking_info.get("pending_eth_qty") or 0.0)
+        if api_pen_eth > 0 and abs(float(eth_staking_info.get("pending_wbeth_qty") or 0.0) - pending_wbeth_in_pool) <= 1e-6:
+            pending_eq_eth = api_pen_eth
+        else:
+            r_use = wbeth_ratio if wbeth_ratio > 0 else 1.0
+            pending_eq_eth = pending_wbeth_in_pool * r_use
+
+    wbeth_eval_rows = []
+    if wbeth_qty > 1e-12 or eth_pending_lots:
+        eth_p = prices.get("ETH", 0.0)
+        wbeth_spot_p = prices.get("WBETH", 0.0)
+        wbeth_cost = total_cost("WBETH")
+        eth_cost = total_cost("ETH")
+        wbeth_eth_spot = cross_prices.get("WBETHETH", 0.0)
+
+        print("\n=== WBETH 質押價值與 ETH 合併回本評估 ===")
+        print(f"  WBETH 持有顆數       : {wbeth_qty:.8f} WBETH")
+        wbeth_eval_rows.append({"Metric": "WBETH_Held_Qty", "Value": round(wbeth_qty, 8), "Unit": "WBETH", "Note": ""})
+
+        if eth_staking_info.get("staking_apr_pct") is not None:
+            print(f"  目前官方質押年化 APR : {eth_staking_info['staking_apr_pct']:.2f}%")
+            wbeth_eval_rows.append({"Metric": "ETH_Staking_APR_Pct", "Value": round(eth_staking_info["staking_apr_pct"], 4), "Unit": "%", "Note": "API rateHistory"})
+        if eth_staking_info.get("thirty_days_profit_in_eth", 0.0) > 0:
+            p30_eth = eth_staking_info["thirty_days_profit_in_eth"]
+            print(f"  近 30 日質押累積收益 : +{p30_eth:.8f} ETH（WBETH 貢獻 +{eth_staking_info['profit_from_wbeth']:.8f} ETH）")
+            wbeth_eval_rows.append({"Metric": "ETH_Staking_30D_Profit", "Value": round(p30_eth, 8), "Unit": "ETH", "Note": "API eth-staking/account"})
+        if eth_staking_info.get("redeem_period_days") is not None:
+            q_note = f"，今日剩餘個人贖回額度 {eth_staking_info['left_redeem_quota']:.4f} ETH" if eth_staking_info.get("left_redeem_quota") is not None else ""
+            print(f"  官方排隊贖回預估天期 : 約 {eth_staking_info['redeem_period_days']} 天{q_note}")
+
+        if wbeth_ratio > 0:
+            wbeth_eq_eth = wbeth_qty * wbeth_ratio
+            wbeth_redeem_usd = wbeth_eq_eth * eth_p
+            wbeth_spot_usd = wbeth_qty * wbeth_spot_p
+            spread_usd = wbeth_redeem_usd - wbeth_spot_usd
+            spread_pct = (spread_usd / wbeth_spot_usd * 100.0) if wbeth_spot_usd > 0 else 0.0
+
+            print(f"  WBETH:ETH 兌換率     : 1 WBETH = {wbeth_ratio:.8f} ETH（來源：{wbeth_ratio_src}）")
+            wbeth_eval_rows.append({"Metric": "Official_WBETH_ETH_Ratio", "Value": round(wbeth_ratio, 8), "Unit": "ETH/WBETH", "Note": wbeth_ratio_src})
+            if wbeth_eth_spot > 0 and wbeth_ratio_src.startswith("API"):
+                disc_pct = (wbeth_eth_spot / wbeth_ratio - 1.0) * 100.0
+                print(f"  現貨 WBETH/ETH 盤口  : {wbeth_eth_spot:.8f} ETH（相較官方匯率 {disc_pct:+.3f}%）")
+                wbeth_eval_rows.append({"Metric": "Spot_WBETHETH_vs_Official_Pct", "Value": round(disc_pct, 4), "Unit": "%", "Note": f"Spot {wbeth_eth_spot:.8f} vs Official {wbeth_ratio:.8f}"})
+
+            if wbeth_qty > 1e-12:
+                print(f"  官方贖回等值 ETH     : {wbeth_eq_eth:.8f} ETH（約 ${wbeth_redeem_usd:,.2f} USD）")
+                print(f"  現貨即賣預估市值     : ${wbeth_spot_usd:,.2f} USD（贖回 vs 現貨價差 {spread_usd:+,.2f} USD / {spread_pct:+.3f}%）")
+                if wbeth_eq_eth > 1e-12 and wbeth_cost > 0:
+                    wb_be_eth = wbeth_cost / wbeth_eq_eth
+                    wb_dist_pct = ((wb_be_eth / eth_p - 1.0) * 100.0) if eth_p > 0 else 0.0
+                    print(f"  單獨 WBETH 解套 ETH價: ${wb_be_eth:,.2f} USD（距現價 {wb_dist_pct:+.2f}%）")
+                    wbeth_eval_rows.append({"Metric": "WBETH_Standalone_Breakeven_ETH", "Value": round(wb_be_eth, 2), "Unit": "USD/ETH", "Note": f"Distance {wb_dist_pct:+.2f}%"})
+
+                wbeth_eval_rows.extend([
+                    {"Metric": "WBETH_Redeem_Equiv_ETH", "Value": round(wbeth_eq_eth, 8), "Unit": "ETH", "Note": ""},
+                    {"Metric": "WBETH_Redeem_Value_USD", "Value": round(wbeth_redeem_usd, 2), "Unit": "USD", "Note": ""},
+                    {"Metric": "WBETH_Spot_Value_USD", "Value": round(wbeth_spot_usd, 2), "Unit": "USD", "Note": f"Spread {spread_usd:+,.2f} USD ({spread_pct:+.3f}%)"},
+                ])
+
+            if eth_pending_lots:
+                print(f"  質押贖回在途池       : {pending_wbeth_in_pool:.8f} WBETH（預估可領 {pending_eq_eth:.8f} ETH｜保留成本 ${pending_cost_in_pool:,.2f} USD｜共 {len(eth_pending_lots)} 批）")
+                for idx, lot in enumerate(eth_pending_lots, start=1):
+                    print(f"    └ 批次#{idx} {lot['time']} | {lot['token_qty']:.8f} {lot['token']} | 保留成本 ${lot['cost']:,.2f} USD | 來源 {lot.get('source', 'CSV')}")
+                wbeth_eval_rows.append({"Metric": "Pending_Redeem_WBETH_Qty", "Value": round(pending_wbeth_in_pool, 8), "Unit": "WBETH", "Note": f"Est {pending_eq_eth:.8f} ETH"})
+                wbeth_eval_rows.append({"Metric": "Pending_Redeem_Cost_USD", "Value": round(pending_cost_in_pool, 2), "Unit": "USD", "Note": f"{len(eth_pending_lots)} lots"})
+
+            combined_eq_eth = eth_qty + wbeth_eq_eth + pending_eq_eth
+            combined_cost = eth_cost + wbeth_cost + pending_cost_in_pool
+            combined_purch_eq_eth = total_purch_qty("ETH") + (total_purch_qty("WBETH") * wbeth_ratio) + (pending_purch_in_pool * wbeth_ratio)
+            if combined_eq_eth > 1e-12:
+                combined_be_eth = combined_cost / combined_eq_eth
+                comb_dist_pct = ((combined_be_eth / eth_p - 1.0) * 100.0) if eth_p > 0 else 0.0
+                comb_val_usd = combined_eq_eth * eth_p
+                comb_upnl_usd = comb_val_usd - combined_cost
+                pending_label = " + 在途贖回" if eth_pending_lots else ""
+                print(f"  ETH+WBETH{pending_label} 合併等值 : {combined_eq_eth:.8f} ETH（合併含息成本 ${combined_cost:,.2f} USD｜贖回估值 ${comb_val_usd:,.2f} USD）")
+                if combined_purch_eq_eth > 1e-12 and abs(combined_purch_eq_eth - combined_eq_eth) > 1e-6:
+                    print(f"  合併純買入 ETH 均價  : ${combined_cost / combined_purch_eq_eth:,.2f} USD")
+                print(f"  合併含息回本 ETH 價  : ${combined_be_eth:,.2f} USD（距 ETH 現價 {comb_dist_pct:+.2f}%｜合併未實現 {comb_upnl_usd:+,.2f} USD）")
+                wbeth_eval_rows.extend([
+                    {"Metric": "Combined_Equiv_ETH", "Value": round(combined_eq_eth, 8), "Unit": "ETH", "Note": f"ETH + WBETH{pending_label}"},
+                    {"Metric": "Combined_Cost_USD", "Value": round(combined_cost, 2), "Unit": "USD", "Note": ""},
+                    {"Metric": "Combined_Breakeven_ETH", "Value": round(combined_be_eth, 2), "Unit": "USD/ETH", "Note": f"Distance {comb_dist_pct:+.2f}%"},
+                ])
+        else:
+            print("  [提示] 目前無法取得 WBETH:ETH 兌換率（離線且無 API），僅能顯示現貨估價。")
+
+    # 若質押贖回在途池仍有殘留且 API 確認沒有進行中的贖回單，提醒檢查 CSV Operation 關鍵字
+    residual_warnings = []
+    for u_coin, lots in staking_redeem_lots.items():
+        if not lots:
+            continue
+        tot_tok = sum(l["token_qty"] for l in lots)
+        tot_c = sum(l["cost"] for l in lots)
+        if tot_tok <= 1e-10 and tot_c <= 0.01:
+            continue
+        if u_coin == "ETH" and api_connected and eth_staking_info.get("redemption_api_ok"):
+            api_pen_wb = float(eth_staking_info.get("pending_wbeth_qty") or 0.0)
+            if tot_tok > api_pen_wb + 1e-6:
+                residual_warnings.append((u_coin, tot_tok, tot_c, api_pen_wb))
+        elif not api_connected:
+            residual_warnings.append((u_coin, tot_tok, tot_c, None))
+
+    if residual_warnings:
+        print("\n[質押贖回在途池檢查提醒]")
+        for u_coin, tot_tok, tot_c, api_pen_wb in residual_warnings:
+            if api_pen_wb is not None:
+                print(
+                    f"  - {u_coin} 在途池尚有 {tot_tok:.8f} 顆憑證（成本 ${tot_c:,.2f} USD），"
+                    f"但 API 顯示目前僅 {api_pen_wb:.8f} WBETH 贖回中；請確認 CSV 贖回到帳的 Operation 關鍵字是否符合 STAKING_OP_KEYWORDS。"
+                )
+            else:
+                print(
+                    f"  - {u_coin} 在途池尚有 {tot_tok:.8f} 顆憑證（成本 ${tot_c:,.2f} USD）尚未配對到贖回到帳紀錄（純 CSV 模式）。"
+                )
+    if staking_redeem_unmatched_in:
+        print(f"\n[質押贖回到帳未配對提醒] 偵測到 {len(staking_redeem_unmatched_in)} 筆贖回到帳在當時無對應扣款批次（可能缺少更早期 CSV）：")
+        for u_dt, u_coin, u_qty, u_op in staking_redeem_unmatched_in[:10]:
+            print(f"  - {u_dt} | +{u_qty:.8f} {u_coin} | {u_op}")
+
     # 彙整並印出合約帳戶損益統計
     futures_coins = sorted(set(futures_pnl.keys()) | set(futures_wallet_api.keys()))
     futures_rows = []
@@ -2517,7 +3078,6 @@ def main():
                     f"（未實現盈虧 {fr['API_Unrealized_PnL']:+,.6f} {f_coin}｜估值約 ${fr['Estimated_Total_Value_USD']:,.2f} USD）"
                 )
 
-    # 彙整並印出歐式期權帳戶損益統計（若有紀錄或持倉）
     options_coins = sorted(set(options_pnl.keys()) | set(options_wallet_api.keys()))
     options_rows = []
     for o_coin in options_coins:
@@ -2549,18 +3109,30 @@ def main():
                     f"（未實現盈虧 {orow['API_Unrealized_PnL']:+,.6f} {o_coin}｜估值約 ${orow['Estimated_Total_Value_USD']:,.2f} USD）"
                 )
 
-    # 若有進行中的槓桿借款，顯示負債提醒（淨資產已自動計入上方全幣種明細）
     if margin_debt_api:
         debt_items = [f"{amt:.6f} {c}" for c, amt in sorted(margin_debt_api.items()) if amt > 1e-8]
         if debt_items:
             print(f"\n[槓桿負債提醒] 目前槓桿帳戶未還借款與應計利息：{', '.join(debt_items)}（全幣種持倉已自動扣除借款，僅計入自有淨權益）")
 
-    # 全帳戶現貨與理財資產總覽加總
+    # 計算跨日質押在途池總成本與估值（供總覽顯示）
+    all_pending_redeem_cost = sum(
+        sum(l["cost"] for l in lots) for lots in staking_redeem_lots.values()
+    )
+    all_pending_redeem_val = 0.0
+    for u_coin, lots in staking_redeem_lots.items():
+        if not lots:
+            continue
+        tok_sum = sum(l["token_qty"] for l in lots)
+        r_u = staking_ratio_by_underlying.get(u_coin, 1.0)
+        all_pending_redeem_val += tok_sum * r_u * prices.get(u_coin, 0.0)
+
     print("\n=== 全帳戶現貨與理財資產總覽（USD）===")
     print(f"  非穩定幣持倉總市值 : ${total_non_stable_val_usd:,.2f} USD")
     print(f"  非穩定幣投入總成本 : ${total_non_stable_cost_usd:,.2f} USD")
     print(f"  持倉未實現總盈虧   : {total_non_stable_unrealized_usd:+,.2f} USD")
     print(f"  歷史已實現總盈虧   : {total_non_stable_realized_usd:+,.2f} USD")
+    if all_pending_redeem_cost > 0.01 or all_pending_redeem_val > 0.01:
+        print(f"  質押贖回在途總估值 : ${all_pending_redeem_val:,.2f} USD（保留在途成本 ${all_pending_redeem_cost:,.2f} USD，未併入上方可用總計）")
     if total_stable_usd > 0:
         print(f"  穩定幣總餘額（含鎖倉）: ${total_stable_usd:,.2f} USD")
     if unpriced_held_coins:
@@ -2629,6 +3201,7 @@ def main():
         futures_rows=futures_rows,
         options_rows=options_rows,
         open_earn_rows=open_earn_rows,
+        wbeth_eval_rows=wbeth_eval_rows,
     )
     print(f"\n[匯出完成] 已輸出至 ./{EXPORT_FOLDER} ：")
     for ep in exported_paths:
